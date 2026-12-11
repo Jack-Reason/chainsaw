@@ -1,0 +1,72 @@
+from scroll2text.merge import Document, MergeOptions
+
+
+def L(*idx):
+    return "\n".join(f"line number {i} with some words" for i in idx)
+
+
+def test_simple_overlap():
+    d = Document()
+    d.add(L(1, 2, 3, 4, 5))
+    assert d.add(L(3, 4, 5, 6, 7)) == 2
+    assert d.lines == L(1, 2, 3, 4, 5, 6, 7).splitlines()
+    assert d.gaps == 0
+
+
+def test_no_movement_adds_nothing():
+    d = Document()
+    d.add(L(1, 2, 3))
+    assert d.add(L(1, 2, 3)) == 0
+    assert d.add(L(2, 3)) == 0
+    assert d.lines == L(1, 2, 3).splitlines()
+
+
+def test_fuzzy_ocr_differences():
+    d = Document()
+    d.add("The quick brown fox jumps\nover the lazy dog and runs\naway into the dark forest")
+    d.add("over the 1azy dog and runs\naway int0 the dark forest\nwhere nobody can find it")
+    assert d.lines[-1] == "where nobody can find it"
+    assert len(d.lines) == 4
+
+
+def test_partial_last_line_replaced():
+    d = Document()
+    # Previous frame misread a half-visible last line.
+    d.add(L(1, 2, 3) + "\nl1ne nvmb")
+    d.add(L(3, 4, 5))
+    assert d.lines == L(1, 2, 3, 4, 5).splitlines()
+
+
+def test_header_noise_at_top_of_new_frame():
+    d = Document()
+    d.add(L(1, 2, 3, 4))
+    d.add("My App  12:41\n" + L(3, 4, 5, 6))
+    assert d.lines == L(1, 2, 3, 4, 5, 6).splitlines()
+
+
+def test_gap_marker_when_no_overlap():
+    d = Document()
+    d.add("roses are red\nviolets are blue")
+    d.add("completely different words\nnothing in common at all")
+    assert d.gaps == 1
+    assert "[…]" in d.text()
+    d2 = Document(MergeOptions(gap_marker=None))
+    d2.add("roses are red\nviolets are blue")
+    d2.add("completely different words\nnothing in common at all")
+    assert "[…]" not in d2.text()
+
+
+def test_repeated_lines_prefer_latest_position():
+    d = Document()
+    d.add("chapter heading text here\naaaa bbbb cccc dddd\nchapter heading text here\neeee ffff gggg hhhh")
+    d.add("chapter heading text here\neeee ffff gggg hhhh\niiii jjjj kkkk llll")
+    assert d.lines[-1] == "iiii jjjj kkkk llll"
+    assert len(d.lines) == 5
+
+
+def test_blank_lines_kept_between_paragraphs():
+    d = Document()
+    d.add("para one line a is here\npara one line b is here\n\npara two line a is here")
+    d.add("para one line b is here\n\npara two line a is here\npara two line b is here")
+    assert d.text() == ("para one line a is here\npara one line b is here\n\n"
+                        "para two line a is here\npara two line b is here\n")
