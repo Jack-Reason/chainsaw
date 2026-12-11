@@ -30,9 +30,22 @@ def locate(page: np.ndarray, frame: np.ndarray) -> float:
     scale = page.shape[1] / frame.shape[1]
     if scale != 1:
         frame = cv2.resize(frame, (page.shape[1], round(frame.shape[0] * scale)))
-    res = cv2.matchTemplate(cv2.cvtColor(page, cv2.COLOR_BGR2GRAY), cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY),
-                            cv2.TM_CCOEFF_NORMED)
-    return float(cv2.minMaxLoc(res)[3][1])
+    return _locate(page, frame)[0]
+
+
+def _locate(page: np.ndarray, frame: np.ndarray) -> tuple[float, float]:
+    """(y offset, match score). Keyframes are straightened by tracking that can
+    drift sideways by a few pixels, so allow some horizontal slack."""
+    pad = 24
+    t = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    t = t[:, pad:-pad] if t.shape[1] == page.shape[1] else t
+    # Shaky views can show the dark bezel beyond the ends of the page.
+    v = t.shape[0]
+    g = cv2.copyMakeBorder(cv2.cvtColor(page, cv2.COLOR_BGR2GRAY), 0, 0, pad, pad, cv2.BORDER_REPLICATE)
+    g = cv2.copyMakeBorder(g, v // 4, v // 4, 0, 0, cv2.BORDER_CONSTANT, value=40)
+    res = cv2.matchTemplate(g, t, cv2.TM_CCOEFF_NORMED)
+    _, score, _, loc = cv2.minMaxLoc(res)
+    return float(loc[1] - v // 4), float(score)
 
 
 def typo(line: str, rng: random.Random, p: float) -> str:
