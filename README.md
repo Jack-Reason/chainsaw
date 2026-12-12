@@ -18,7 +18,8 @@ coming back are all handled.
 1. **Check each frame.** The video is sampled (6 fps by default). A quick
    detector looks for lines of text. The analysis resolution adapts to the
    text size, so small text in a 4K frame (a tablet across the desk) is
-   found too. Frames without text (the camera points
+   found too. A tablet's bezel or a window border doesn't hide the text next
+   to it, even in a bright room. Frames without text (the camera points
    at the desk, the screen dims, a blank page) are skipped. Frames much
    blurrier than their neighbours (mid-swipe, refocusing) are still used to
    follow the motion, but are never read.
@@ -27,8 +28,11 @@ coming back are all handled.
    overlapping pixels. This measures scrolling separately from hand shake,
    rotation and keystone tilt. Fast, blurred swipes fall back to phase
    correlation. A page turned in place (`more`, `less`, a page-down key) keeps
-   the window frame but changes the text, so it fails that check and starts
-   a new keyframe rather than passing for the same view.
+   the window frame but changes the text. In a monospaced font, the new page's
+   letters also fall in the same character cells, so the two pages correlate
+   somewhat. A real match therefore has to agree clearly better than the same
+   match shifted by one text line. A page turn doesn't, so it starts a new
+   keyframe rather than passing for the same view.
 3. **Pick keyframes.** Every time the content has moved about half a screen,
    the sharpest frame from that stretch is kept. Keyframes are **straightened**:
    warped into page coordinates, and deskewed against their own text lines so
@@ -44,7 +48,8 @@ coming back are all handled.
      with Ollama (the default), LM Studio, llama.cpp's `llama-server`, MLX-VLM
      and vLLM.
    - `tesseract`: the Tesseract OCR engine. Frames are scaled to a good text
-     size, dark mode is inverted, and bezel edges and ruled lines are erased.
+     size, cropped to the text area, dark mode (judged on the screen, not the
+     room around it) is inverted, and bezel edges and ruled lines are erased.
      Lines cut off at the frame edge and low-confidence lines are dropped.
 6. **Stitch** the transcriptions together. Consecutive keyframes overlap, so
    the end of one transcription is lined up against the start of the next with
@@ -58,6 +63,9 @@ coming back are all handled.
    covers coming back to an earlier place: nothing is appended until the view
    moves past the end. If a frame matches nothing at all (for example, you
    scrolled too fast), a `[…]` marker is inserted and you get a warning.
+   Screen chrome is left out: a line that turns up at the top or bottom of
+   most frames but never in the middle (a status bar, a title bar,
+   `--More--`) belongs to the screen, not the text.
    At the end, blocks read out of order are put right. Say `cat` showed the
    end of a file before you paged through it from the top: when the text
    reaches that end, the block read first moves there. A block that later
@@ -218,6 +226,7 @@ Useful options:
 | `--direction horizontal` | For text that scrolls sideways. |
 | `--no-rectify` | Don't straighten keyframes. The originals are read as filmed. |
 | `--frames-only --save-frames DIR` | Preview which frames would be read (straightened), without reading them. |
+| `--save-frames DIR` with `--engine tesseract` | Also saves each `*.tesseract.png`: the exact image Tesseract read (cropped, scaled, inverted). Look here when a sharp frame reads badly. |
 | `--save-raw raw.jsonl` | Save each frame's raw transcription, for debugging. |
 | `--prompt-file FILE` | Use your own transcription instructions. |
 | `--no-gap-marker` | Don't insert `[…]` where frames failed to overlap. |

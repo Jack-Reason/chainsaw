@@ -150,6 +150,38 @@ class Document:
     gaps: int = 0
     quality: list[float | None] = field(default_factory=list)  # per line, if the reader gives one
     breaks: list[int] = field(default_factory=list)  # where each block after a gap starts in ``lines``
+    edges: list[list[str]] = field(default_factory=list)  # each frame's first and last lines
+    middles: list[list[str]] = field(default_factory=list)  # and the rest
+
+    # -- screen chrome --------------------------------------------------------
+
+    _EDGE = 3  # lines at each end of a frame that may be chrome
+
+    def _is_chrome(self, line: str) -> bool:
+        """A line that turns up at the edge of most frames: a status bar, a
+        title bar, a pager prompt. It belongs to the screen, not the text."""
+        n = _norm(line)
+        if not n or len(self.edges) < 3:
+            return False
+        hits = sum(any(fuzz.ratio(n, e) >= 85 for e in frame) for frame in self.edges)
+        if hits < max(3, 0.5 * len(self.edges)):
+            return False
+        # Look-alike lines all through the text (a log) are content.
+        inside = sum(any(fuzz.ratio(n, e) >= 85 for e in frame) for frame in self.middles)
+        return inside <= 0.1 * len(self.middles)
+
+    def _strip_chrome(self, lines: list[str], q: list) -> tuple[list[str], list]:
+        lines, q = list(lines), list(q)
+        for _ in range(self._EDGE):
+            while lines and not lines[0].strip():
+                lines.pop(0), q.pop(0)
+            if lines and self._is_chrome(lines[0]):
+                lines.pop(0), q.pop(0)
+            while lines and not lines[-1].strip():
+                lines.pop(), q.pop()
+            if lines and self._is_chrome(lines[-1]):
+                lines.pop(), q.pop()
+        return lines, q
 
     def add(self, text: str, quality: list[float | None] | None = None, adjacent: bool = False) -> int:
         """Merge one frame's transcription. Returns the number of lines appended.
@@ -168,6 +200,13 @@ class Document:
         while new and not new[-1].strip():
             new.pop()
             q.pop()
+        if not new:
+            return 0
+        body = [_norm(x) for x in new if x.strip()]
+        if len(body) > 4 * self._EDGE:  # only frames with a middle tell chrome from text
+            self.edges.append(body[: self._EDGE] + body[-self._EDGE :])
+            self.middles.append(body[self._EDGE : -self._EDGE])
+        new, q = self._strip_chrome(new, q)
         if not new:
             return 0
         if len(self.quality) != len(self.lines):
@@ -272,6 +311,8 @@ class Document:
         to continue where the text now ends: move it there. A block that the
         last one turns out to contain entirely is a repeat: drop it.
         """
+        blocks = [self._strip_chrome(lines, q) for lines, q in self._blocks()]
+        self._set_blocks([b for b in blocks if b[0]] or blocks[:1])
         changed = True
         while changed and self.breaks:
             changed = False

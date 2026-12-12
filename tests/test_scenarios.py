@@ -95,3 +95,22 @@ def test_terminal_small_text_and_page_jumps(tmp_path):
     assert main([str(path), "-o", str(out), "--engine", "tesseract", "-q"]) == 0
     s = score(out.read_text().splitlines(), lines)
     assert s["cer"] < 0.03 and s["missing"] <= 3, s
+
+
+@pytest.mark.skipif(not has_tesseract or not os.environ.get("SCROLL2TEXT_SLOW"),
+                    reason="slow (renders a 2.5K video); set SCROLL2TEXT_SLOW=1")
+def test_tablet_in_bright_room_paged_with_more(tmp_path):
+    """A hand-held tablet in a bright room: the file's end shown by `cat`, then
+    `more` pages turned in place (same window, new text), a status bar, and a
+    camera swing away and back. Every page must be read, in order, without the
+    tablet's own status bar."""
+    from terminal import terminal_lines, write_terminal_video
+    lines = terminal_lines(170, seed=3)
+    path = tmp_path / "tablet.mp4"
+    write_terminal_video(str(path), lines, jack=True)
+    out = tmp_path / "out.txt"
+    assert main([str(path), "-o", str(out), "--engine", "tesseract", "-q"]) == 0
+    got = out.read_text().splitlines()
+    s = score(got, lines)
+    assert s["cer"] < 0.03 and s["missing"] <= 8, s
+    assert not any("10:17am" in x for x in got)

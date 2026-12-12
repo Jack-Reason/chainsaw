@@ -137,3 +137,13 @@ def test_block_read_again_later_is_dropped():
     d.add("\n".join(_numbered(0, 15)))
     d.add("\n".join(_numbered(13, 40)))
     assert d.text().splitlines() == _numbered(0, 40)
+
+
+def test_screen_chrome_is_stripped():
+    # A status bar on top and a pager prompt at the bottom of every frame.
+    body = _numbered(0, 60)
+    d = Document(MergeOptions())
+    for k in range(0, 50, 10):
+        frame = ["10:17am Sat 12 Dec        100%", ""] + body[k:k + 14] + ["", f"--More--({k + 14}%)"]
+        d.add("\n".join(frame))
+    assert d.text().splitlines() == body[:54]

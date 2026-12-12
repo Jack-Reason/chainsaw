@@ -15,6 +15,7 @@ blank line between paragraphs, as the vision prompt asks of the model.
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .frames import probe_text
+from .frames import probe_text, text_region
 from .ocr import ReaderError
 
 
@@ -38,6 +39,7 @@ class TesseractConfig:
 
 class TesseractReader:
     def __init__(self, cfg: TesseractConfig | None = None):
+        self.last_input: np.ndarray | None = None
         self.cfg = cfg or TesseractConfig()
 
     def check(self) -> None:
@@ -64,10 +66,26 @@ class TesseractReader:
 
     def _prepare(self, image: np.ndarray) -> np.ndarray:
         gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY) if image.ndim == 3 else image
+        width, found = probe_text(gray)
+        k = gray.shape[1] / width  # analysis px -> image px
+        if found:
+            # Read only the text area: the room around a tablet is no help, and
+            # whether it is dark mode is a question about the screen, not the room.
+            h, w = gray.shape
+            small = gray if width == w else cv2.resize(gray, (width, max(16, round(h * width / w))),
+                                                      interpolation=cv2.INTER_AREA)
+            box = text_region(small)
+            if box is not None:
+                pad = 2.0 * float(np.median([t for _, _, t in found]))
+                x0 = max(0, int((box[0] - pad) * k))
+                y0 = max(0, int((box[1] - pad) * k))
+                x1 = min(w, int((box[0] + box[2] + pad) * k))
+                y1 = min(h, int((box[1] + box[3] + pad) * k))
+                gray = gray[y0:y1, x0:x1]
+                found = [(cy - y0 / k, length, thick) for cy, length, thick in found]
         h, w = gray.shape
         if np.median(gray) < 110:
             gray = 255 - gray  # dark mode: Tesseract wants dark text on light
-        width, found = probe_text(gray)
         if found:
             # Blob thickness ~ the height of a line of glyphs, at analysis scale.
             thick = float(np.median([t for _, _, t in found]))
@@ -76,7 +94,7 @@ class TesseractReader:
             gaps = [b - a for a, b in zip(ys, ys[1:]) if b - a > 2]
             if len(gaps) >= 3:
                 thick = min(thick, float(np.percentile(gaps, 25)))
-            thick *= w / width
+            thick *= k
             scale = self.cfg.line_height / max(thick, 1.0)
             # Shrinking only helps with really big text; too small is far worse.
             scale = float(np.clip(scale, 1.0 if scale > 0.5 else 0.4, 4.0))
@@ -92,6 +110,7 @@ class TesseractReader:
     def read(self, image: np.ndarray) -> tuple[str, list[float | None]]:
         """Text, and a confidence (0-100) for each output line (None for blank lines)."""
         gray = self._prepare(image)
+        self.last_input = gray  # for --save-frames
         return read_tsv(self._run(gray), gray.shape, self.cfg.min_conf)
 
     def _run(self, gray: np.ndarray) -> str:
@@ -100,7 +119,10 @@ class TesseractReader:
             raise ReaderError("failed to encode frame as PNG")
         cmd = [self.cfg.binary, "stdin", "stdout", "-l", self.cfg.lang, "--psm", str(self.cfg.psm), "tsv"]
         try:
-            r = subprocess.run(cmd, input=buf.tobytes(), capture_output=True, timeout=self.cfg.timeout)
+            # Tesseract's own threading gains nothing on one page and slows to a
+            # crawl when the machine is busy; one thread unless told otherwise.
+            env = {**os.environ, "OMP_THREAD_LIMIT": os.environ.get("OMP_THREAD_LIMIT", "1")}
+            r = subprocess.run(cmd, input=buf.tobytes(), capture_output=True, timeout=self.cfg.timeout, env=env)
         except FileNotFoundError as e:
             raise ReaderError(f"'{self.cfg.binary}' was not found; install Tesseract") from e
         except subprocess.TimeoutExpired as e:

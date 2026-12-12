@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from scroll2text.cli import main
-from scroll2text.frames import _features, _match, estimate_skew, text_lines
+from scroll2text.frames import _features, _match, estimate_skew, line_pitch, text_lines
 from scroll2text.merge import Document
 from scroll2text.tesseract import read_tsv
 from synth import make_lines, make_scene, render_page
@@ -94,5 +94,9 @@ def test_page_turned_in_place_is_not_the_same_view():
     a = cv2.cvtColor(_screen(lines, 0, "--More--(10%)"), cv2.COLOR_BGR2GRAY)
     b = cv2.cvtColor(_screen(lines, 44, "--More--(40%)"), cv2.COLOR_BGR2GRAY)
     shifted = np.roll(a, 5, axis=1)
-    assert _match(_features(a), _features(shifted)) is not None
-    assert _match(_features(a), _features(b)) is None
+
+    def feats(g):
+        return _features(g, line_pitch(text_lines(g)))
+
+    assert _match(feats(a), feats(shifted)) is not None
+    assert _match(feats(a), feats(b)) is None

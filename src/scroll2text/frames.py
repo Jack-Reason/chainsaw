@@ -164,8 +164,33 @@ def text_lines(gray: np.ndarray) -> list[tuple[float, float, float]]:
     ``gray`` should be about ``_ANALYSIS_WIDTH`` wide. Robust to a few degrees
     of tilt because it measures each blob's rotated bounding box.
     """
+    return [(cy, length, thick) for cy, length, thick, _ in _text_blobs(gray)]
+
+
+def text_region(gray: np.ndarray) -> tuple[int, int, int, int] | None:
+    """Bounding box (x, y, w, h) of the text lines in ``gray``, or None."""
+    rects = [r for *_, r in _text_blobs(gray)]
+    if len(rects) < 2:
+        return None
+    x0 = min(r[0] for r in rects)
+    y0 = min(r[1] for r in rects)
+    x1 = max(r[0] + r[2] for r in rects)
+    y1 = max(r[1] + r[3] for r in rects)
+    return x0, y0, x1 - x0, y1 - y0
+
+
+def _text_blobs(gray: np.ndarray) -> list[tuple[float, float, float, tuple[int, int, int, int]]]:
     H, W = gray.shape
     mask = _glyph_mask(gray)
+    # Long edges (a tablet's bezel, a window border) are not glyphs; left in,
+    # they join every line they come near into one big blob. They are tall or
+    # wide but sparse, unlike glyphs or even a dense block of text.
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    if n > 1:
+        bw, bh, area = stats[1:, 2], stats[1:, 3], stats[1:, 4]
+        edge = ((bh > H / 6) | (bw > W / 3)) & (area < 0.12 * bw * bh)
+        if edge.any():
+            mask = np.where(np.isin(labels, 1 + np.flatnonzero(edge)), 0, mask).astype(np.uint8)
     close_w = max(5, W // 50)
     joined = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, 1)))
     contours, _ = cv2.findContours(joined, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
@@ -187,7 +212,7 @@ def text_lines(gray: np.ndarray) -> list[tuple[float, float, float]]:
         # and contain gaps (glyphs, not a solid bar).
         if area < 0.45 * length * thick or not 0.2 < ink < 0.95:
             continue
-        out.append((cy, length, thick))
+        out.append((cy, length, thick, (x, y, w, h)))
     return out
 
 
@@ -200,15 +225,21 @@ def probe_text(gray: np.ndarray) -> tuple[int, list[tuple[float, float, float]]]
     """
     h, w = gray.shape
     widths = [x for x in _PROBE_WIDTHS if x < w] + [w]
-    found: tuple[int, list] = (widths[0], [])
+    tried = []
     for x in widths:
+        if x > _PROBE_WIDTHS[-1] and tried and max(len(lines) for _, lines in tried) >= 3:
+            break  # full resolution only as a last resort: it is slow to track
         small = gray if x == w else cv2.resize(gray, (x, max(16, round(h * x / w))), interpolation=cv2.INTER_AREA)
-        lines = text_lines(small)
-        if len(lines) >= 2:
-            found = (x, lines)
-            if np.median([t for _, _, t in lines]) >= _MIN_LINE_PX:
-                break
-    return found
+        tried.append((x, text_lines(small)))
+    most = max(len(lines) for _, lines in tried)
+    if most < 2:
+        return widths[0], []
+    # Too small a width merges dense rows into a few thick blobs: take the
+    # smallest width that finds (nearly) all the lines, at a measurable size.
+    for x, lines in tried:
+        if len(lines) >= 0.75 * most and np.median([t for _, _, t in lines]) >= _MIN_LINE_PX:
+            return x, lines
+    return max(tried, key=lambda e: len(e[1]))
 
 
 def estimate_skew(gray: np.ndarray, limit: float = 10.0) -> float:
@@ -242,21 +273,37 @@ _BF = cv2.BFMatcher(cv2.NORM_HAMMING)
 class _Feats:
     pts: np.ndarray
     des: np.ndarray
-    img: np.ndarray  # softened grayscale, for verifying matches densely
+    img: np.ndarray  # glyph texture, for verifying matches densely
+    pitch: float | None = None  # line spacing in pixels, if the text has a regular one
 
 
-def _features(gray: np.ndarray) -> _Feats | None:
+def _features(gray: np.ndarray, pitch: float | None = None) -> _Feats | None:
     kp, des = _ORB.detectAndCompute(gray, None)
     if des is None or len(kp) < _MIN_INLIERS:
         return None
     # Compare glyphs, not pixels: around a small screen, a static desk would
     # otherwise make a page change look like the same view.
-    return _Feats(np.float32([k.pt for k in kp]), des, cv2.GaussianBlur(_glyph_mask(gray), (0, 0), 2.0))
+    # And compare what varies along a row: rows of text sit at the same
+    # heights on every page, so the row pattern alone would correlate.
+    soft = cv2.GaussianBlur(_glyph_mask(gray).astype(np.float32), (0, 0), 2.0)
+    texture = soft - cv2.blur(soft, (max(9, gray.shape[1] // 30) | 1, 1))
+    return _Feats(np.float32([k.pt for k in kp]), des, texture, pitch)
+
+
+def line_pitch(lines: list[tuple[float, float, float]]) -> float | None:
+    """Typical spacing of text lines (pixels), from ``text_lines`` output."""
+    ys = sorted(cy for cy, _, _ in lines)
+    gaps = [q - p for p, q in zip(ys, ys[1:]) if q - p > 2]
+    if len(gaps) < 3:
+        return None
+    return float(np.median(gaps))
 
 
 _MIN_AGREEMENT = 0.45  # normalised correlation of the overlap needed to accept a match
 _SURE_AGREEMENT = 0.75  # below this, a match also needs plenty of inliers
-_PHASE_AGREEMENT = 0.6  # the same check for a translation found by phase correlation
+_CLEAR_AGREEMENT = 0.85  # pages that merely look alike never agree this well
+_MIN_MARGIN = 0.25  # how much better than one line off a match must agree
+_PHASE_AGREEMENT = 0.45  # the same check for a translation found by phase correlation
 
 
 def _agreement(H: np.ndarray, a: _Feats, b: _Feats) -> float:
@@ -268,15 +315,57 @@ def _agreement(H: np.ndarray, a: _Feats, b: _Feats) -> float:
     h, w = b.img.shape
     warped = cv2.warpPerspective(a.img, H, (w, h), flags=cv2.INTER_LINEAR)
     valid = cv2.warpPerspective(np.full(a.img.shape, 255, np.uint8), H, (w, h), flags=cv2.INTER_NEAREST)
-    valid = cv2.erode(valid, _K3, iterations=2) > 0
-    if valid.mean() < 0.08:
+    v = (cv2.erode(valid, _K3, iterations=2) > 0).astype(np.float32)
+    if v.mean() < 0.08:
         return 0.0  # too little overlap to tell
-    x = warped[valid].astype(np.float32)
-    y = b.img[valid].astype(np.float32)
-    x -= x.mean()
-    y -= y.mean()
-    d = float(np.sqrt((x * x).sum() * (y * y).sum()))
-    return float((x * y).sum() / d) if d > 0 else 0.0
+    # Judge band by band (rows of the frame) and take the median: identical
+    # window chrome (a title bar, a status bar) then can't vouch for text
+    # that disagrees everywhere else. Sums per row, then per band.
+    # Every other row is plenty: text lines are many rows tall.
+    v, warped, y = v[::2], warped[::2], b.img[::2]
+    h = v.shape[0]
+    xv = warped * v
+    yv = y * v
+    rows = np.stack([v.sum(1), xv.sum(1), yv.sum(1), (xv * warped).sum(1), (yv * y).sum(1), (xv * y).sum(1)])
+    n = 8
+    edges = [h * k // n for k in range(n + 1)]
+    bands = np.add.reduceat(rows, edges[:-1], axis=1).astype(np.float64)
+
+    def ncc(c: np.ndarray) -> float | None:
+        cnt, sx, sy, sxx, syy, sxy = c
+        if cnt < 1:
+            return None
+        vx, vy = sxx - sx * sx / cnt, syy - sy * sy / cnt
+        if vx < 1e-3 * cnt * 255 or vy < 1e-3 * cnt * 255:
+            return None  # blank in one of them
+        return float((sxy - sx * sy / cnt) / np.sqrt(vx * vy))
+
+    scores = []
+    for k in range(n):
+        if bands[0, k] < 0.3 * (edges[k + 1] - edges[k]) * w:
+            continue
+        r = ncc(bands[:, k])
+        if r is not None:
+            scores.append(r)
+    if len(scores) >= 3:
+        return float(np.median(scores))
+    r = ncc(bands.sum(axis=1))
+    return r if r is not None else 0.0
+
+
+def _distinct(H: np.ndarray, a: _Feats, b: _Feats, agree: float) -> bool:
+    """Does the alignment beat the same alignment one text line off?
+
+    Two pages of the same screen line up on window chrome, and in a
+    monospaced font the same letters keep turning up in the same character
+    cells. A true alignment beats its neighbour by a clear margin; a
+    coincidence doesn't.
+    """
+    if b.pitch is None or agree >= _CLEAR_AGREEMENT:
+        return True
+    off = max(_agreement(_translation(0, d) @ H, a, b) for d in (-b.pitch, b.pitch))
+    log.debug("one line off: agreement %.2f", off)
+    return agree - off >= _MIN_MARGIN
 
 
 def _plausible(H: np.ndarray, width: int = _ANALYSIS_WIDTH) -> bool:
@@ -327,8 +416,8 @@ def _match(a: _Feats | None, b: _Feats | None) -> tuple[np.ndarray, int] | None:
     agree = _agreement(H, a, b)
     log.debug("match: %d/%d inliers, agreement %.2f", inliers, len(good), agree)
     if agree < _MIN_AGREEMENT or (agree < _SURE_AGREEMENT and inliers < 2 * _MIN_INLIERS):
-        # A few inliers with middling agreement is what two different pages
-        # of the same screen give: same window chrome, different text.
+        return None
+    if not _distinct(H, a, b, agree):
         return None
     return H, inliers
 
@@ -435,6 +524,7 @@ class _Selector:
     extent_px: float | None = None  # height of the text area (scroll axis), analysis px
     width_seen: int | None = None
     blind_run: int = 0  # consecutive samples placed by phase correlation alone
+    last_seen: _Sample | None = None  # last placed sample with features
 
     # -- geometry ---------------------------------------------------------
 
@@ -557,13 +647,21 @@ class _Selector:
                 # means the camera is looking at something else).
                 (dx, dy), resp = cv2.phaseCorrelate(r.small.astype(np.float32), s.small.astype(np.float32),
                                                     self._window(s.small.shape))
-                agree = _agreement(_translation(-dx, -dy), s.feats, r.feats) \
-                    if s.feats is not None and r.feats is not None else 1.0
+                step = _translation(-dx, -dy)
+                agree, ok = 1.0, True
+                if s.feats is not None:
+                    # Check the step against the last view with features (the
+                    # previous one may have been too blurred to have any).
+                    v = r if r.feats is not None else self.last_seen
+                    if v is not None and v.segment == r.segment and v.feats is not None:
+                        H = np.linalg.inv(v.H) @ r.H @ step
+                        agree = _agreement(H, s.feats, v.feats)
+                        ok = agree >= _PHASE_AGREEMENT and _distinct(H, s.feats, v.feats, agree)
                 log.debug("frame %d: phase shift (%.1f, %.1f), response %.2f, agreement %.2f",
                           s.index, dx, dy, resp, agree)
-                if resp >= self.opts.min_response and agree >= _PHASE_AGREEMENT:
+                if resp >= self.opts.min_response and ok:
                     self.blind_run += 1
-                    return r.H @ _translation(-dx, -dy), a
+                    return r.H @ step, a
         if texty and self.library and not (a is not None and not self.segments[a.segment].emitted):
             found = self._search_library(s)
             if found:
@@ -655,13 +753,16 @@ class _Selector:
         found = lines if lines is not None else text_lines(small)
         n_lines = len(found)
         texty = n_lines >= self.opts.min_text_lines
-        s = _Sample(idx, t, frame, small, _features(small) if texty else None, _sharpness(small))
+        s = _Sample(idx, t, frame, small, _features(small, line_pitch(found)) if texty else None, _sharpness(small))
         if texty:
             self.sharp_hist.append(s.sharpness)
         sharp = texty and s.sharpness >= self.opts.blur_ratio * max(self.sharp_hist)
 
         blind = self.blind_run
         placed = self._track(s, texty)
+        # Placed by phase correlation alone: good enough to keep following the
+        # page, too uncertain (and usually too blurred) to read.
+        guessed = placed is not None and self.blind_run > blind
         if placed is None or self.blind_run == blind:
             self.blind_run = 0  # placed by features, or not at all
         if placed is not None and placed[1] is not self.anchor:
@@ -686,7 +787,9 @@ class _Selector:
             s.H, s.segment = placed[0], placed[1].segment
             s.pos = self._position(s.H, small.shape)
         self.ref = self.prev = s
-        if not texty:
+        if s.feats is not None:
+            self.last_seen = s
+        if not texty or guessed:
             return  # tracked through blur, but never a keyframe
         first = not self.segments[s.segment].emitted
         lower = 0.0 if first else self.advance * 0.5

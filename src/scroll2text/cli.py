@@ -84,7 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
     o = p.add_argument_group("output and debugging")
     o.add_argument("--no-gap-marker", action="store_true",
                    help="don't insert '[…]' where consecutive frames didn't overlap")
-    o.add_argument("--save-frames", type=Path, metavar="DIR", help="save the chosen keyframes as JPEGs here")
+    o.add_argument("--save-frames", type=Path, metavar="DIR",
+                   help="save the chosen keyframes as JPEGs here (with --engine tesseract, also the image "
+                        "Tesseract read)")
     o.add_argument("--save-raw", type=Path, metavar="FILE",
                    help="save each frame's raw transcription as JSON lines (useful for tuning)")
     o.add_argument("--frames-only", action="store_true",
@@ -158,6 +160,9 @@ def run(args: argparse.Namespace) -> int:
             t1 = time.monotonic()
             if isinstance(model, TesseractReader):
                 text, quality = model.read(kf.image)
+                if args.save_frames:
+                    cv2.imwrite(str(args.save_frames / f"frame_{n:04d}_{kf.time:07.2f}s.tesseract.png"),
+                                model.last_input)
             else:
                 text, quality = model.transcribe(kf.image), None
             # Tracking says this frame overlaps the previous one: the merge may
