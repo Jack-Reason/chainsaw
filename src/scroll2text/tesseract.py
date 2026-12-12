@@ -70,8 +70,16 @@ class TesseractReader:
         width, found = probe_text(gray)
         if found:
             # Blob thickness ~ the height of a line of glyphs, at analysis scale.
-            thick = float(np.median([t for _, _, t in found])) * w / width
-            scale = float(np.clip(self.cfg.line_height / max(thick, 1.0), 0.4, 4.0))
+            thick = float(np.median([t for _, _, t in found]))
+            # Dense rows can merge into one blob; line spacing caps the estimate.
+            ys = sorted(cy for cy, _, _ in found)
+            gaps = [b - a for a, b in zip(ys, ys[1:]) if b - a > 2]
+            if len(gaps) >= 3:
+                thick = min(thick, float(np.percentile(gaps, 25)))
+            thick *= w / width
+            scale = self.cfg.line_height / max(thick, 1.0)
+            # Shrinking only helps with really big text; too small is far worse.
+            scale = float(np.clip(scale, 1.0 if scale > 0.5 else 0.4, 4.0))
         else:
             scale = 1.0
         if abs(scale - 1.0) > 0.1:
@@ -229,6 +237,10 @@ def read_tsv(tsv: str, shape: tuple[int, int], min_conf: float) -> tuple[str, li
             out.append("")
             confs.append(None)
         para = False
-        out.append(" ".join(ln.words))
+        words = list(ln.words)
+        # A capital I at the start of a sentence is often read as "|".
+        if len(words) > 1 and words[0] == "|" and words[1][:1].isalpha():
+            words[0] = "I"
+        out.append(" ".join(words))
         confs.append(ln.conf)
     return "\n".join(out), confs

@@ -183,6 +183,16 @@ class Document:
             # long ago: look for it in the whole document.
             start, tail = 0, self.lines
             al = align(tail, new, self.opts)
+        if al is not None:
+            last_t, last_n = al.pairs[-1]
+            first_n = al.pairs[0][1]
+            dangling = len(tail) - 1 - last_t
+            # Text already read reappears as a whole screenful; a line or two
+            # matching far back (a repeated heading) is coincidence.
+            if dangling > self.opts.max_dangling and (last_n - first_n + 1) < 0.5 * len(new):
+                log.info("only %d of %d lines match text far back; treating as new text",
+                         len(al.pairs), len(new))
+                al = None
         if al is None:
             self.gaps += 1
             log.warning("no overlap with previous frame; text may be missing here")
