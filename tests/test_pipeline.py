@@ -52,7 +52,7 @@ def test_end_to_end(tmp_path, server, seed, typo_rate):
     lines, page, path = _make(tmp_path, seed=seed)
     state["model"] = FakeModel(page, lines, typo_rate, seed)
     out = tmp_path / "out.txt"
-    rc = main([str(path), "-o", str(out), "--base-url", url, "-m", "fake-vl", "-q"])
+    rc = main([str(path), "-o", str(out), "-e", "vision", "--base-url", url, "-m", "fake-vl", "-q"])
     assert rc == 0
     got = out.read_text().splitlines()
     if typo_rate == 0:
@@ -66,13 +66,13 @@ def test_end_to_end(tmp_path, server, seed, typo_rate):
 def test_missing_model_is_reported(tmp_path, server, caplog):
     _, url = server
     _, _, path = _make(tmp_path, n_lines=20)
-    rc = main([str(path), "--base-url", url, "-m", "nope"])
+    rc = main([str(path), "-e", "vision", "--base-url", url, "-m", "nope"])
     assert rc == 3
     assert "not available" in caplog.text
 
 
 def test_no_server(tmp_path, caplog):
     _, _, path = _make(tmp_path, n_lines=20)
-    rc = main([str(path), "--base-url", "http://127.0.0.1:9/v1"])
+    rc = main([str(path), "-e", "vision", "--base-url", "http://127.0.0.1:9/v1"])
     assert rc == 3
     assert "cannot reach" in caplog.text

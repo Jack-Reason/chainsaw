@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "scroll2text"
-version = "0.2.0"
-description = "Turn a phone video of scrolling text on a screen into a text file, with a local vision model or Tesseract OCR."
+version = "0.3.0"
+description = "Turn a phone video of scrolling text on a screen into a text file (built-in OCR; optional vision model or Tesseract)."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
@@ -13,6 +13,8 @@ dependencies = [
     "numpy>=1.24",
     "requests>=2.28",
     "rapidfuzz>=3.0",
+    "rapidocr>=3.10",
+    "onnxruntime>=1.17",
 ]
 
 [project.optional-dependencies]

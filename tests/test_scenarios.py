@@ -46,7 +46,7 @@ def test_vision_reads_everything_exactly(name, videos, server, tmp_path):
     path, lines, page = videos[name]
     state["model"] = FakeModel(page, lines)
     out = tmp_path / "out.txt"
-    rc = main([str(path), "-o", str(out), "--base-url", url, "-m", "fake-vl", "-q"])
+    rc = main([str(path), "-o", str(out), "-e", "vision", "--base-url", url, "-m", "fake-vl", "-q"])
     assert rc == 0
     assert out.read_text().splitlines() == lines
 

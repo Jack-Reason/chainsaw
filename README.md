@@ -1,19 +1,62 @@
 # scroll2text
 
-Turn a phone video of text scrolling on a screen into a plain text file. Each
-frame is read **on your laptop**, by a local vision model or by the Tesseract
-OCR engine. Nothing goes to the cloud.
+Turn a phone video of text scrolling on a screen into a plain text file. Every
+frame is read **on your computer**: the default engine is PP-OCR (through
+RapidOCR, models bundled with the package, CPU only). Nothing goes to the
+cloud, and no model server, GPU or internet connection is needed.
 
 ```
-scroll2text IMG_4821.MOV                     # vision model (Ollama by default); writes IMG_4821.txt
-scroll2text IMG_4821.MOV --engine tesseract  # Tesseract OCR: no model server, no GPU
+pip install .                                 # needs ffmpeg on PATH
+scroll2text IMG_4821.MOV -o IMG_4821.txt      # text; the rest goes to IMG_4821.noise.txt
 ```
 
-Real recordings are fine: a shaking hand, a crooked phone, jerky scrolling,
-moments where the screen shows no text, and looking away from the screen and
-coming back are all handled.
+Real recordings are fine: a shaking hand, a camera turned sideways, smooth or
+jerky scrolling, brief scrolling back, pages turned in place (`more`,
+page-down), moments with no text, and motion blur. What isn't the scrolling
+document (status bar, browser chrome, sidebars, menus, tables, captions,
+collapsed-section rows, references, shell prompts) is written to a separate
+noise file (`--noise FILE`, or `--noise none`).
 
-## How it works
+The default engine spends at most about 3.5 times the clip's length
+(`--time-budget`); a 4-core laptop CPU is plenty.
+
+## How the default engine works
+
+1. **Analyse every frame** at 960 px: sharpness, and motion by phase
+   correlation. Cuts where the page changes in place (a page turned) split the
+   video into views.
+2. **Pick frames to read.** Within a view, each next frame must still overlap
+   the last one by more than half a screen; among those, the crispest wins.
+   Phone video of a scrolling screen alternates smeared frames with the odd
+   crisp one, and repeated (duplicated) frames look still while being just as
+   smeared, so sharpness decides, not apparent stillness. The first frames
+   after a page turn are skipped (a remote screen may still be redrawing).
+3. **Read** the chosen frames at full resolution in parallel, after finding
+   which way up the text is. Quotes and dashes, which the recogniser always
+   reads as plain ASCII, are measured on the glyphs (curly quotes slant; an em
+   dash fills its cell).
+4. **Re-read** frames that read poorly (low recogniser confidence: motion blur,
+   focus hunting) from a crisper neighbour, then use spare time for a second
+   look at every view, so that one frame's misreading is outvoted.
+5. **Lay out each frame.** Text fixed on screen across the video (status bar,
+   window title) is noise. Terminal/monospace text is told apart from documents
+   (rows of exactly equal length end at the same column). For documents, the
+   body column is the margin where the most text starts, set at one line pitch;
+   sidebars, panels, floats, captions and tables are set aside. Terminal rows
+   that fill the width are hard wraps and are joined back.
+6. **Stitch** the frames' lines into one document with an overlap alignment
+   that must hold end to end, so repeated passages can't place a frame wrongly.
+   Each line is the reading closest to all the others, weighted by sharpness and
+   the recogniser's confidence. Back matter after a heading such as
+   "References", and lines nobody read with confidence, go to the noise file.
+
+## The other engines (`--engine vision`, `--engine tesseract`)
+
+The original pipeline remains available: a local vision model through an
+OpenAI-compatible API (Ollama, LM Studio, llama.cpp, MLX-VLM, vLLM), or
+Tesseract. It has its own keyframe tracking, described below.
+
+### How the other engines work
 
 1. **Check each frame.** The video is sampled (6 fps by default). A quick
    detector looks for lines of text. The analysis resolution adapts to the

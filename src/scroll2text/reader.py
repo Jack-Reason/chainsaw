@@ -81,12 +81,14 @@ def orientation(img: np.ndarray) -> int:
     horiz = vert = 0.0
     long_v = []
     for b in det.boxes:
-        e1 = np.linalg.norm(b[1] - b[0]); e2 = np.linalg.norm(b[2] - b[1])
-        if e1 >= e2:
-            horiz += e1
+        v1, v2 = b[1] - b[0], b[2] - b[1]
+        e = v1 if np.linalg.norm(v1) >= np.linalg.norm(v2) else v2   # the box's long side
+        L = float(np.linalg.norm(e))
+        if abs(e[0]) >= abs(e[1]):
+            horiz += L
         else:
-            vert += e2
-            long_v.append((e2, b))
+            vert += L
+            long_v.append((L, b))
     if vert <= 1.5 * horiz:
         return 0
     long_v.sort(key=lambda t: -t[0])

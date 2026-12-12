@@ -19,6 +19,8 @@ class FrameStats:
     resp: np.ndarray     # phase-correlation response (1 = same picture moved, ~0 = new picture)
     scale: float         # analysis pixels -> full-resolution pixels
     fps: float
+    w: int = 960         # analysis frame size
+    h: int = 540
 
 
 def analyze(path: str) -> FrameStats:
@@ -39,7 +41,7 @@ def analyze(path: str) -> FrameStats:
             dx.append(sx); dy.append(sy); resp.append(r)
         prev = f
     return FrameStats(np.array(sharp), np.array(dx), np.array(dy), np.array(resp),
-                      info.width / W, info.fps)
+                      info.width / W, info.fps, W, H)
 
 
 def change_events(st: FrameStats) -> np.ndarray:
@@ -56,19 +58,31 @@ def change_events(st: FrameStats) -> np.ndarray:
     return change
 
 
-def select_frames(st: FrameStats, move_frac: float = 0.2, static_picks: int = 3,
-                  min_gap_s: float = 0.5, max_gap_s: float = 4.0, settle: int = 3) -> list[int]:
-    """Split the video into short stretches and keep the sharpest frame of each.
+def frame_quality(st: FrameStats) -> np.ndarray:
+    """Sharpness discounted by motion: a frame taken mid-scroll is smeared even when its
+    edges look strong."""
+    # Sharpness is the signal that counts: phone video of a scrolling screen alternates
+    # smeared frames with the odd crisp one, and a repeated (duplicated) frame shows no
+    # motion while being just as smeared. Motion only breaks near-ties.
+    mot = np.hypot(st.dx, st.dy)
+    vm = np.maximum(mot, np.r_[mot[1:], 0.0])        # motion into and out of the frame
+    return st.sharp / (1.0 + (vm / 25.0) ** 2)
 
-    The video is first cut into views at in-place content changes (a page turned). Within
-    a view, a stretch ends when the picture has moved by `move_frac` of the frame height;
-    a steady view is read `static_picks` times. Frames just after a change are skipped:
-    the screen may still be redrawing.
+
+def select_frames(st: FrameStats, move_frac: float = 0.4, static_picks: int = 3,
+                  min_gap_s: float = 0.5, max_gap_s: float = 4.0, settle: int = 3) -> list[int]:
+    """Choose the frames to read: steady, sharp frames that together cover all the text.
+
+    The video is first cut into views at in-place content changes (a page turned). Within a
+    view, each next frame is chosen among those that still overlap the last one (the
+    picture moved less than `move_frac` of the frame height since), preferring steady,
+    sharp frames that get furthest; a steady view is read `static_picks` times. Frames
+    just after a change are skipped: the screen may still be redrawing.
     """
     n = len(st.sharp)
-    H = ANALYSIS_WIDTH * 9 / 16
-    limit = move_frac * H
-    mot = np.hypot(st.dx, st.dy)
+    dmax = move_frac
+    q = frame_quality(st)
+    pos = np.cumsum(np.c_[st.dx / st.w, st.dy / st.h], axis=0)   # in frame extents
     change = change_events(st)
     cuts = [0] + [int(i) for i in np.where(change)[0]] + [n]
     usable = np.ones(n, bool)
@@ -78,21 +92,36 @@ def select_frames(st: FrameStats, move_frac: float = 0.2, static_picks: int = 3,
         usable[v0:v0 + max(settle, int(0.3 * (v1 - v0)))] = False
     picks = []
     for v0, v1 in zip(cuts, cuts[1:]):
-        if v1 - v0 < 1:
+        idx = np.arange(v0, v1)
+        idx = idx[usable[idx]]
+        if len(idx) == 0:
             continue
         vlen = (v1 - v0) / st.fps
-        gap = int(round(st.fps * min(max_gap_s, max(min_gap_s, vlen / static_picks))))
-        start, acc = v0, np.zeros(2)
-        for i in range(v0 + 1, v1 + 1):
-            end = i == v1
-            if not end:
-                acc += (st.dx[i], st.dy[i])   # net movement: hand shake cancels out, scrolling adds up
-                end = (np.hypot(*acc) > limit and i - start >= 3) or i - start >= gap
-            if end:
-                seg = np.arange(start, i)
-                seg = seg[usable[seg]] if usable[seg].any() else seg
-                picks.append(int(seg[np.argmax(st.sharp[seg])]))
-                start, acc = i, np.zeros(2)
+        gapf = st.fps * min(max_gap_s, max(min_gap_s, vlen / static_picks))
+
+        def reach(p, js):
+            d = np.hypot(*(pos[js] - pos[p]).T)
+            return np.maximum(d / dmax, (js - p) / gapf)
+
+        # first pick: best frame among those overlapping the view's first frame
+        r = reach(idx[0], idx)
+        win = idx[r <= 1.0]
+        p = int(win[np.argmax(q[win])])
+        picks.append(p)
+        while True:
+            js = idx[idx > p]
+            if len(js) == 0:
+                break
+            r = reach(p, js)
+            if r[-1] <= 0.5:
+                break                     # the rest of the view is already covered
+            ok = r <= 1.0
+            if not ok.any():
+                p = int(js[0])            # nothing overlaps: take the next frame
+            else:
+                cand, rc = js[ok], r[ok]
+                p = int(cand[np.argmax(q[cand] * (0.5 + rc))])
+            picks.append(p)
     return picks
 
 

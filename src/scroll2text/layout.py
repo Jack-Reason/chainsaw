@@ -52,9 +52,22 @@ class Line:
     @property
     def cy(self): return float(np.mean([s.cy for s in self.segs]))
 
+    @property
+    def score(self):
+        """Character-weighted recognition confidence of the main segments."""
+        sg = self.main or self.segs
+        n = sum(len(s.text) for s in sg)
+        return sum(len(s.text) * s.score for s in sg) / n if n else 0.0
+
     def text(self, segs=None):
         segs = self.main if segs is None else segs
         return " ".join(s.text.strip() for s in segs if s.text.strip())
+
+
+def confidence(score: float) -> float:
+    """Reading weight from the recogniser's score: clean text scores about 0.99, text
+    smeared by motion 0.85-0.93 (and comes out as plausible-looking garbage)."""
+    return float(np.clip((score - 0.86) / 0.12, 0.02, 1.0) ** 2)
 
 
 def to_segs(read: dict) -> list:
@@ -97,15 +110,31 @@ def group_lines(segs: list) -> list:
     return out
 
 
-def _fit_margin(lines, min_chars=15):
-    """Robust left-margin line x = a*y + b through the starts of the main column's lines."""
+def _split_chunks(lines, hmed, gap=1.8):
+    """Pieces of visual lines separated by a column-sized gap."""
+    out = []
+    for ln in lines:
+        cur = [ln.segs[0]]
+        for s in ln.segs[1:]:
+            if s.x0 - cur[-1].x1 > gap * hmed:
+                out.append(Line(cur)); cur = []
+            cur.append(s)
+        out.append(Line(cur))
+    return out
+
+
+def _fit_margin(lines, min_chars=15, by_chars=False):
+    """Robust left-margin line x = a*y + b through the starts of the main column's lines.
+    With by_chars, candidate margins are scored by the amount of text starting on them
+    (so a column of long prose lines beats a sidebar of short entries)."""
     pts = [(ln.segs[0].x0, ln.segs[0].cy, ln.h, len(ln.text(ln.segs))) for ln in lines]
-    cand = [(x, y, h) for x, y, h, n in pts if n >= min_chars]
+    cand = [(x, y, h, n) for x, y, h, n in pts if n >= min_chars]
     if len(cand) < 3:
-        cand = [(x, y, h) for x, y, h, n in pts]
+        cand = list(pts)
     if not cand:
         return None
     xs = np.array([c[0] for c in cand]); ys = np.array([c[1] for c in cand]); hs = np.array([c[2] for c in cand])
+    ns = np.array([c[3] for c in cand], float) if by_chars else np.ones(len(cand))
     hmed = float(np.median(hs))
     best = None
     n = len(xs)
@@ -127,7 +156,7 @@ def _fit_margin(lines, min_chars=15):
         res = xs - (a * ys + b)
         inl = np.abs(res) < 0.6 * hmed
         # weight by text amount so the long prose lines decide
-        sc = float(inl.sum())
+        sc = float(ns[inl].sum())
         if best is None or sc > best[0]:
             best = (sc, a, b, inl)
     sc, a, b, inl = best
@@ -137,23 +166,71 @@ def _fit_margin(lines, min_chars=15):
     return float(a), float(b), hmed
 
 
-def layout(read: dict, fixed: set | None = None) -> tuple:
+def frame_is_mono(read: dict) -> bool:
+    """Monospaced text wraps at a fixed column: several long rows of exactly the same
+    character count end at the same x. (Votes from all frames decide for the video.)"""
+    lines = group_lines(to_segs(read))
+    rows = [(len(ln.text(ln.segs)), ln.segs[0].x0, ln.segs[-1].x1) for ln in lines]
+    rows = [r for r in rows if r[0] >= 30]
+    counts = {}
+    for n, _, _ in rows:
+        counts[n] = counts.get(n, 0) + 1
+    for W, k in counts.items():
+        if k < 4:
+            continue
+        sel = [r for r in rows if r[0] in (W, W - 1)]
+        if len(sel) < 5:
+            continue
+        adv = float(np.median([(x1 - x0) / n for n, x0, x1 in sel]))
+        ends = [x1 for n, _, x1 in sel if n == W]
+        if max(ends) - min(ends) < 1.2 * adv:
+            return True
+    return False
+
+
+def layout(read: dict, fixed: set | None = None, mono: bool | None = None) -> tuple:
     """Return (lines, noise_segments): the frame's visual lines with main-column segments marked."""
     segs = to_segs(read)
     noise = [s for i, s in enumerate(segs) if fixed and i in fixed]
     segs = [s for i, s in enumerate(segs) if not (fixed and i in fixed)]
+    if mono is None:
+        mono = frame_is_mono(read)
     lines = group_lines(segs)
-    fit = _fit_margin(lines)
+    if mono:
+        fit = _fit_margin(lines)
+    else:
+        hm0 = float(np.median([s.h for s in segs])) if segs else 0.0
+        fit = _fit_margin(_split_chunks(lines, hm0), by_chars=True)
     if fit is None:
         return [], noise
     a, b, hmed = fit
+    if mono:
+        lines, hm = _main_mono(lines, a, b, hmed)
+    else:
+        lines, hm = _main_prose(lines, a, b, hmed)
+    lines.sort(key=lambda ln: ln.cy)
+    _prune_main(lines, hm, mono)
+    for ln in lines:
+        for sg in ln.main:
+            sg.text = fix_punct(sg.text, sg.punct, mono)
+            if not mono:
+                sg.text = CITE_LOOSE.sub("", CITE.sub("", sg.text))
+            sg.text = EYE.sub("I", sg.text)
+    for ln in lines:
+        noise.extend(ln.other)
+    if mono:
+        _mark_wraps([ln for ln in lines if ln.main], a, b)
+    return lines, noise
+
+
+def _main_mono(lines, a, b, hmed):
+    """Terminal/code: the column starts at the margin; wide gaps inside a row are tabs."""
     main_h = []
     for ln in lines:
         m = a * ln.cy + b
-        tol = 0.8 * hmed
         start = None
         for k, s in enumerate(ln.segs):
-            if s.x0 >= m - tol and s.x0 <= m + 6 * hmed:
+            if m - 0.8 * hmed <= s.x0 <= m + 6 * hmed:
                 start = k
                 break
         if start is None:
@@ -162,7 +239,6 @@ def layout(read: dict, fixed: set | None = None) -> tuple:
         ln.main = ln.segs[start:]
         ln.other = ln.segs[:start]
         main_h.append(ln.main[0].h)
-    # right edge of the column: where the long lines end
     hm = float(np.median(main_h)) if main_h else hmed
     for ln in lines:
         if not ln.main:
@@ -176,23 +252,132 @@ def layout(read: dict, fixed: set | None = None) -> tuple:
             keep.append(s)
         ln.other += ln.main[len(keep):]
         ln.main = keep
-    lines.sort(key=lambda ln: ln.cy)
-    _prune_main(lines, hm)
-    mono = _is_mono([ln for ln in lines if ln.main])
-    for ln in lines:
-        for sg in ln.main:
-            sg.text = fix_punct(sg.text, sg.punct, mono)
-    for ln in lines:
-        noise.extend(ln.other)
-    _mark_wraps([ln for ln in lines if ln.main], a, b)
-    return lines, noise
+    return lines, hm
 
 
+def _main_prose(lines, a, b, hmed):
+    """Documents and web pages. Body text is set at one line pitch; it starts at the margin,
+    or (beside a left float such as an image) in an aligned block of full lines with no
+    body text beside it. Captions (tighter pitch), infoboxes and side panels (text beside
+    the body, ragged left edges) are left out."""
+    # chunks: pieces of a visual line separated by a column-sized gap
+    starts = np.array([(s.x0 - (a * s.cy + b)) for ln in lines for s in ln.segs])
+
+    def column_edge(s):
+        """Several other segments start at this x: the left edge of a column (infobox, table)."""
+        r = s.x0 - (a * s.cy + b)
+        return int((np.abs(starts - r) < 0.4 * hmed).sum()) - 1 >= 2
+
+    chunks = []
+    for ln in lines:
+        first = len(chunks)
+        cur = [ln.segs[0]]
+        for s in ln.segs[1:]:
+            gap = s.x0 - cur[-1].x1
+            if gap > 1.8 * hmed or (gap > 0.8 * hmed and column_edge(s)):
+                chunks.append(Line(cur)); cur = []
+            cur.append(s)
+        chunks.append(Line(cur))
+        for c in chunks[first:]:
+            c.cells = [s.text for s in ln.segs]      # the whole visual row, for table detection
+    for c in chunks:
+        c.rel = c.x0 - (a * c.cy + b)
+    marg = sorted((c for c in chunks if -0.8 * hmed <= c.rel <= 2.5 * hmed), key=lambda c: c.cy)
+    d = np.diff([c.cy for c in marg])
+    d = d[(d > 0.8 * hmed) & (d < 3.0 * hmed)]
+    P = float(np.median(d)) if len(d) else 1.35 * hmed
+    # aligned blocks: same left edge, consecutive lines
+    blocks = []
+    for c in sorted(chunks, key=lambda c: c.rel):
+        for bl in blocks:
+            if abs(bl[0].rel - c.rel) < 0.5 * hmed:
+                bl.append(c)
+                break
+        else:
+            blocks.append([c])
+    runs = []
+    for bl in blocks:
+        bl.sort(key=lambda c: c.cy)
+        cur = [bl[0]]
+        for c in bl[1:]:
+            if c.cy - cur[-1].cy > 1.6 * P:
+                runs.append(cur); cur = []
+            cur.append(c)
+        runs.append(cur)
+
+    def pitch(run):
+        return float(np.median(np.diff([c.cy for c in run]))) if len(run) > 1 else None
+
+    body = set()
+    for run in runs:
+        r0 = float(np.median([c.rel for c in run]))
+        p = pitch(run)
+        if -0.8 * hmed <= r0 <= 2.5 * hmed and (p is None or p >= 0.88 * P):
+            body.update(id(c) for c in run)
+    body_y = [c.cy for c in chunks if id(c) in body]
+    for run in runs:
+        r0 = float(np.median([c.rel for c in run]))
+        p = pitch(run)
+        if r0 <= 2.5 * hmed or len(run) < 3 or p is None or not (0.88 * P <= p <= 1.2 * P):
+            continue
+        if np.median([len(c.text(c.segs)) for c in run]) < 20:
+            continue
+        y0, y1 = run[0].cy - 0.5 * P, run[-1].cy + 0.5 * P
+        if any(y0 <= y <= y1 for y in body_y):
+            continue                     # text beside the body: a float or a side panel
+        body.update(id(c) for c in run)
+    out = []
+    for c in chunks:
+        if id(c) in body:
+            c.main = list(c.segs)
+        else:
+            c.other = list(c.segs)
+        out.append(c)
+    hm = float(np.median([c.h for c in out if c.main])) if any(c.main for c in out) else hmed
+    return out, hm
+
+
+# footnote markers in rendered documents: [12], [nb 3], [a], [citation needed]
+CITE = re.compile(r"\[(?:\d{1,3}|nb \d{1,3}|note \d{1,3}|[a-z]|citation needed)\](?:\[(?:\d{1,3}|nb \d{1,3}|[a-z])\])*", re.I)
+# a footnote marker the recogniser half-read: short bracketed junk glued to a word or stop
+CITE_LOOSE = re.compile(r"(?<=[\w.,;:)\]])\[[^\[\]\s]{0,7}[\])](?![\w])")
+# capital I read as l before a hyphenated number (I-75)
+EYE = re.compile(r"\bl(?=-\d)")
 PAGER = re.compile(r"^[-\s]*(more|--more--|\(end\)|lines \d+-\d+.*)[-\s]*(\(\d+%\))?\s*$", re.I)
 PROMPT = re.compile(r"\S+@[\w.-]+:[~/][^\s]*[$#]\s*(.*)$")
 
 
-def _prune_main(lines, hm):
+def _drop(ln):
+    ln.other += ln.main
+    ln.main = []
+
+
+# a collapsed section's header row in a web page ("List of ... [show]")
+TOGGLE = re.compile(r"\[(show|hide|expand|collapse)\]\s*$", re.I)
+
+
+def _prune_tables(ml):
+    """Rendered documents: table rows (several short cells spread across the line) and
+    the short caption line right above a table are not running text; neither are the
+    header rows of collapsed sections."""
+    rows = []
+    for k, ln in enumerate(ml):
+        cells = [t.strip() for t in getattr(ln, "cells", None) or [s.text for s in ln.main]]
+        if len(cells) >= 4 and np.median([len(c) for c in cells]) <= 6:
+            rows.append(k)
+    for k in rows:
+        if k > 0 and k - 1 not in rows:
+            cap = ml[k - 1].text().strip()
+            if len(cap) < 60 and not cap.endswith((".", ",", ";", ":", "?", "!")) and \
+                    ml[k].cy - ml[k - 1].cy < 3.0 * ml[k].h:
+                _drop(ml[k - 1])
+        _drop(ml[k])
+    for ln in ml:
+        if ln.main and TOGGLE.search(ln.text()):
+            _drop(ln)
+
+
+def _prune_main(lines, hm, mono=False):
     """Drop main-column lines that are not body text: much smaller/larger type (window
     titles, menu bars), short isolated bits far above or below the text block (buttons,
     dock icons) and terminal furniture (pager prompts, shell prompts)."""
@@ -225,12 +410,15 @@ def _prune_main(lines, hm):
                 for ln in r:
                     ln.other += ln.main; ln.main = []
     ml = [ln for ln in lines if ln.main]
+    if not mono:
+        _prune_tables(ml)
+        ml = [ln for ln in lines if ln.main]
     if ml and PAGER.match(ml[-1].text()):
         ml[-1].other += ml[-1].main; ml[-1].main = []
     for ln in ml:
         for k, sg in enumerate(ln.main):
             m = PROMPT.search(sg.text)
-            if m and not m.group(1):
+            if m:
                 head = sg.text[:m.start()].rstrip()
                 if head:
                     sg.text = head
@@ -257,12 +445,12 @@ def _is_mono(lines) -> bool:
 
 def fix_punct(text: str, punct: list, mono: bool) -> str:
     """Restore typographic dashes and quotes from glyph measurements (see punct.py)."""
-    if not punct:
-        return text
-    t = list(text)
-    for i, c, f in punct:
-        if i >= len(t) or t[i] != c:
+    from .assemble import UNMEASURED
+    t = [UNMEASURED.get(c, c) for c in text]       # unmeasured until shown otherwise
+    for i, c, f in punct or []:
+        if i >= len(t) or text[i] != c:
             continue
+        t[i] = c
         if c == "-":
             run = f.get("run", 0)
             if mono:

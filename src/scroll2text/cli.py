@@ -1,4 +1,8 @@
-"""scroll2text: phone video of scrolling text -> text file, using a local vision model."""
+"""scroll2text: phone video of scrolling text -> text file.
+
+The default engine reads frames with PP-OCR (RapidOCR, models bundled with the package, runs
+on the CPU, no server or internet needed). The older engines (a local vision model server,
+or Tesseract) remain available with --engine."""
 
 from __future__ import annotations
 
@@ -34,17 +38,26 @@ def _crop(value: str) -> tuple[int, int, int, int]:
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="scroll2text",
-        description="Extract the text from a phone video of text scrolling on a screen, "
-        "using a vision model running locally (Ollama, LM Studio, llama.cpp, MLX...) or Tesseract OCR.",
+        description="Extract the text from a phone video of text scrolling on a screen. "
+        "Text that is not part of the scrolling document (status bars, sidebars, menus, captions, "
+        "references) goes to a separate noise file.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("video", help="input video (.MOV/.MP4 from an iPhone, or anything OpenCV can read)")
     p.add_argument("-o", "--output", help="output text file (default: <video name>.txt next to the video; '-' for stdout)")
 
-    p.add_argument("-e", "--engine", choices=["vision", "tesseract"],
-                   default=os.environ.get("SCROLL2TEXT_ENGINE", "vision"),
-                   help="how to read each frame: a local vision model, or the Tesseract OCR engine "
-                   "(no model server needed; env SCROLL2TEXT_ENGINE)")
+    p.add_argument("--noise", metavar="FILE",
+                   help="where to write the text judged not part of the document "
+                   "(default: <output name>.noise.txt; 'none' to skip)")
+    p.add_argument("-e", "--engine", choices=["ocr", "vision", "tesseract"],
+                   default=os.environ.get("SCROLL2TEXT_ENGINE", "ocr"),
+                   help="ocr: built-in PP-OCR pipeline (default, needs nothing else). "
+                   "vision: a local vision model server. tesseract: the Tesseract OCR engine "
+                   "(env SCROLL2TEXT_ENGINE)")
+    p.add_argument("-j", "--workers", type=int, help="parallel OCR processes (default: all CPU cores)")
+    p.add_argument("--time-budget", type=float, default=3.5,
+                   help="ocr engine: spend at most about this many times the clip's length on "
+                   "re-reading blurred frames and second looks")
 
     m = p.add_argument_group("vision model (--engine vision)")
     m.add_argument("-m", "--model", default=os.environ.get("SCROLL2TEXT_MODEL", "qwen2.5vl:7b"),
@@ -86,7 +99,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="don't insert '[…]' where consecutive frames didn't overlap")
     o.add_argument("--save-frames", type=Path, metavar="DIR", help="save the chosen keyframes as JPEGs here")
     o.add_argument("--save-raw", type=Path, metavar="FILE",
-                   help="save each frame's raw transcription as JSON lines (useful for tuning)")
+                   help="save each frame's raw reading (ocr engine: JSON, reused on the next run "
+                   "if present; others: JSON lines). Useful for tuning")
     o.add_argument("--frames-only", action="store_true",
                    help="just select (and with --save-frames, save) keyframes; don't call the model")
     o.add_argument("-q", "--quiet", action="store_true", help="only print errors")
@@ -95,11 +109,43 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+def run_ocr(args: argparse.Namespace, video: Path) -> int:
+    from .convert import convert
+    t0 = time.monotonic()
+    try:
+        res = convert(str(video), workers=args.workers, budget=args.time_budget,
+                      cache=str(args.save_raw) if args.save_raw else None)
+    except RuntimeError as e:
+        log.error("%s", e)
+        return 2
+    if args.output == "-":
+        sys.stdout.write(res.text)
+        out = None
+    else:
+        out = Path(args.output) if args.output else video.with_suffix(".txt")
+        out.write_text(res.text, encoding="utf-8")
+    noise = args.noise
+    if noise is None and out is not None:
+        noise = str(out.with_name(out.stem + ".noise.txt"))
+    if noise and noise.lower() != "none":
+        Path(noise).write_text(res.noise, encoding="utf-8")
+    log.info("%s text from %d frames%s in %.0fs%s",
+             "terminal/monospace" if res.mono else "document", res.frames_read,
+             f" -> {out}" if out else "", time.monotonic() - t0,
+             f" (noise -> {noise})" if noise and noise.lower() != "none" else "")
+    if not res.text.strip():
+        log.warning("no text was recognised")
+        return 1
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     video = Path(args.video)
     if not video.is_file():
         log.error("no such file: %s", video)
         return 2
+    if args.engine == "ocr":
+        return run_ocr(args, video)
 
     try:
         info = video_info(str(video))

@@ -13,10 +13,28 @@ def norm(t: str) -> str:
     return re.sub(r"\s+", " ", t).strip()
 
 
+# Punctuation the recogniser reads as plain ASCII; layout refines it from glyph shapes and
+# marks the ones it could not measure with these placeholders, which abstain in the vote.
+UNMEASURED = {"'": "\ue000", '"': "\ue001", "-": "\ue002"}
+_FOLD = str.maketrans({"\u2018": "'", "\u2019": "'", "\u201c": '"', "\u201d": '"', "\u2013": "-",
+                       "\u2014": "-", "\ue000": "'", "\ue001": '"', "\ue002": "-"})
+_PLAIN = str.maketrans({v: k for k, v in UNMEASURED.items()})
+_PLACEHOLDERS = frozenset(UNMEASURED.values())
+
+
+def fold(t: str) -> str:
+    return t.translate(_FOLD)
+
+
+def plain(t: str) -> str:
+    """Placeholders back to the recogniser's reading."""
+    return t.translate(_PLAIN)
+
+
 def sim(a: str, b: str) -> float:
     if not a or not b:
         return 0.0
-    return fuzz.ratio(a, b) / 100.0
+    return fuzz.ratio(fold(a), fold(b)) / 100.0
 
 
 @dataclass
@@ -25,6 +43,7 @@ class Reading:
     weight: float
     frame: int
     join: str = "\n"       # how this line attaches to the next one ("" for a hard wrap)
+    conf: float = 1.0      # recogniser confidence for this line (0..1)
 
 
 @dataclass
@@ -38,10 +57,24 @@ class Pos:
         # weighted medoid: the reading closest to all others, favouring sharp frames
         best, bs = None, -1.0
         for r in rs:
-            s = r.weight * 0.5 + sum(o.weight * sim(r.text, o.text) for o in rs if o is not r)
+            s = r.weight * (0.5 + sum(o.weight * sim(r.text, o.text) for o in rs if o is not r))
             if s > bs:
                 best, bs = r, s
-        return best
+        # typographic punctuation: vote per character among readings of the same text
+        f = fold(best.text)
+        same = [r for r in rs if len(r.text) == len(best.text) and fold(r.text) == f]
+        t = list(best.text)
+        for i, c in enumerate(f):
+            if c not in UNMEASURED:
+                continue
+            votes = {}
+            for r in same:
+                ch = r.text[i]
+                if ch not in _PLACEHOLDERS:
+                    votes[ch] = votes.get(ch, 0.0) + r.weight
+            if votes:
+                t[i] = max(votes, key=votes.get)
+        return Reading("".join(t), best.weight, best.frame, best.join, best.conf)
 
     @property
     def text(self):
@@ -81,7 +114,7 @@ def align(frag: list, contig: list):
     n, m = len(frag), len(contig)
     if n == 0 or m == 0:
         return 0.0, []
-    S = cdist(frag, contig, scorer=fuzz.ratio, workers=1) / 100.0
+    S = cdist([fold(t) for t in frag], [fold(t) for t in contig], scorer=fuzz.ratio, workers=1) / 100.0
     wf = np.array([_weight(t) for t in frag]); wc = np.array([_weight(t) for t in contig])
     W = np.minimum(wf[:, None], wc[None, :])
     V = W * np.clip((S - 0.72) / 0.13, -1.0, 1.0)
@@ -135,11 +168,14 @@ class Assembler:
     def _texts(self, c: Contig):
         return [p.text for p in c.pos]
 
-    def add(self, lines: list, weight: float, frame: int, joins=None):
-        """lines: texts of the main column, top to bottom."""
+    def add(self, lines: list, weight, frame: int, joins=None, confs=None):
+        """lines: texts of the main column, top to bottom; weight: one per frame or per line."""
         lines = [norm(t) for t in lines]
+        ws = list(weight) if isinstance(weight, (list, tuple, np.ndarray)) else [weight] * len(lines)
         keep = [k for k, t in enumerate(lines) if t]
         lines = [lines[k] for k in keep]
+        ws = [ws[k] for k in keep]
+        cf = [confs[k] for k in keep] if confs else [1.0] * len(lines)
         joins = [joins[k] for k in keep] if joins else ["\n"] * len(lines)
         if not lines:
             return
@@ -149,12 +185,12 @@ class Assembler:
             if ev >= self.min_ev and pairs:
                 hits.append((ev, ci, pairs))
         if not hits:
-            self.contigs.append(Contig([Pos([Reading(t, weight, frame, jn)]) for t, jn in zip(lines, joins)], frame))
+            self.contigs.append(Contig([Pos([Reading(t, w, frame, jn, c)]) for t, w, jn, c in zip(lines, ws, joins, cf)], frame))
             return
         hits.sort(key=lambda h: -h[0])
         ev, ci, pairs = hits[0]
         c = self.contigs[ci]
-        self._integrate(c, lines, joins, weight, frame, pairs)
+        self._integrate(c, lines, joins, ws, frame, pairs, cf)
         # does the fragment also bridge to other contigs? merge them through the updated contig
         others = [h[1] for h in hits[1:]]
         for oi in sorted(others, reverse=True):
@@ -164,8 +200,8 @@ class Assembler:
                 self._merge(c, o, p2)
                 self.contigs.pop(oi)
 
-    def _integrate(self, c: Contig, lines, joins, weight, frame, pairs):
-        new = [Pos([Reading(t, weight, frame, jn)]) for t, jn in zip(lines, joins)]
+    def _integrate(self, c: Contig, lines, joins, ws, frame, pairs, cf):
+        new = [Pos([Reading(t, w, frame, jn, c_)]) for t, w, jn, c_ in zip(lines, ws, joins, cf)]
         self._merge_pos(c, new, pairs)
 
     def _merge(self, c: Contig, o: Contig, pairs):
@@ -256,5 +292,54 @@ class Assembler:
         cs = sorted(self.contigs, key=start)
         out = []
         for c in cs:
-            out.append([Reading(p.text, 1.0, 0, p.join) for p in c.pos])
+            out.append([Reading(plain(b.text), 1.0, b.frame, p.join, max(r.conf for r in p.readings))
+                        for p in c.pos for b in [p.best()]])
         return out
+
+
+_HYPH = re.compile(r"[A-Za-z]-$")
+_BULLET = re.compile(r"^\s*[\u2022\u25cf\u25e6\u2023\u2043\u00b7]\s+")
+# headings that open a document's back matter: what follows is apparatus, not the text
+BACKMATTER = re.compile(r"^(notes|references|footnotes|citations|sources|bibliography|works cited|"
+                        r"further reading|external links|notes and references)$", re.I)
+
+
+def split_noise(blocks: list, prose: bool, min_conf: float = 0.3):
+    """Separate the document from leftovers: lines nobody could read with confidence,
+    and (in prose) the back matter after a heading such as "References"."""
+    keep, noise = [], []
+    for b in blocks:
+        kb = [r for r in b if r.conf >= min_conf]
+        noise.extend(r.text for r in b if r.conf < min_conf)
+        if kb:
+            keep.append(kb)
+    if prose:
+        total = sum(len(b) for b in keep)
+        seen = 0
+        for bi, b in enumerate(keep):
+            for li, r in enumerate(b):
+                if seen >= 0.5 * total and BACKMATTER.match(r.text.strip()):
+                    noise.extend(x.text for x in b[li:])
+                    for bb in keep[bi + 1:]:
+                        noise.extend(x.text for x in bb)
+                    keep = keep[:bi] + ([b[:li]] if li else [])
+                    return keep, noise
+                seen += 1
+    return keep, noise
+
+
+def render(blocks: list, prose: bool) -> str:
+    """Assembled blocks to text. In prose, a line broken after a hyphen ("west-" /
+    "southwest") is one word: the browser broke it at the hyphen; list bullets go."""
+    out = []
+    for b in blocks:
+        parts = []
+        for k, r in enumerate(b):
+            j = r.join
+            t = _BULLET.sub("", r.text) if prose else r.text
+            nxt = b[k + 1].text if k + 1 < len(b) else ""
+            if prose and j == "\n" and _HYPH.search(t) and nxt[:1].islower():
+                j = ""
+            parts.append(t + j)
+        out.append("".join(parts).rstrip())
+    return "\n".join(out) + "\n"

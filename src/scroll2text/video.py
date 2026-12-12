@@ -57,7 +57,7 @@ def frames(path: str, width: int | None = None, height: int | None = None, gray:
     vf.append("format=gray" if gray else "format=bgr24")
     ch = 1 if gray else 3
     cmd = [_ffmpeg(), "-v", "error", "-nostdin", "-threads", "0", "-i", path, "-vf", ",".join(vf),
-           "-f", "rawvideo", "-"]
+           "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=W * H * ch * 2)
     n = W * H * ch
     i = 0
@@ -69,6 +69,33 @@ def frames(path: str, width: int | None = None, height: int | None = None, gray:
             a = np.frombuffer(b, np.uint8)
             yield i, (a.reshape(H, W) if gray else a.reshape(H, W, 3))
             i += 1
+    finally:
+        p.stdout.close()
+        p.kill()
+        p.wait()
+
+
+def frames_at(path: str, indices, gray: bool = False):
+    """Yield (index, frame) at full resolution for the given frame indices only."""
+    want = sorted(set(int(i) for i in indices))
+    if not want:
+        return
+    info = probe(path)
+    W, H = info.width, info.height
+    expr = "+".join(f"eq(n\\,{i})" for i in want)
+    vf = f"select='{expr}'," + ("format=gray" if gray else "format=bgr24")
+    ch = 1 if gray else 3
+    cmd = [_ffmpeg(), "-v", "error", "-nostdin", "-threads", "0", "-i", path, "-vf", vf,
+           "-fps_mode", "passthrough", "-f", "rawvideo", "-"]
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=W * H * ch * 2)
+    n = W * H * ch
+    try:
+        for i in want:
+            b = p.stdout.read(n)
+            if len(b) < n:
+                break
+            a = np.frombuffer(b, np.uint8)
+            yield i, (a.reshape(H, W) if gray else a.reshape(H, W, 3))
     finally:
         p.stdout.close()
         p.kill()
