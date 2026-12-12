@@ -76,17 +76,39 @@ def timeline(n_lines: int, fps: float, seed: int = 0) -> list[tuple[float, str |
     return t
 
 
-def write_terminal_video(path: str, lines: list[str], size=(2560, 1440), fps: float = 24, seed: int = 0) -> None:
+def timeline_more(n_lines: int, fps: float, seed: int = 0) -> list[tuple[float, str | None]]:
+    """Like Jack's clip: `cat` leaves the END of the file on screen, then `more`
+    pages through from the top; every screen is held steady for a few seconds."""
+    rng = random.Random(seed)
+    t: list[tuple[float, str | None]] = [(float(n_lines - ROWS), None)] * int(fps * rng.uniform(4, 5))
+    top = 0.0
+    while True:
+        pct = int(100 * min(1.0, (top + ROWS - 1) / n_lines))
+        t += [(top, f"--More--({pct}%)")] * int(fps * rng.uniform(3.5, 5.5))
+        if top + ROWS - 1 >= n_lines:
+            break
+        top = min(top + ROWS - 2, n_lines - ROWS + 1)
+    return t
+
+
+def write_terminal_video(path: str, lines: list[str], size=(2560, 1440), fps: float = 24, seed: int = 0,
+                         jack: bool = False) -> None:
+    """``jack``: mimic the real clip: smaller tablet, `cat` tail then `more`
+    pages held steady, and one fast camera move in the middle."""
     rng = np.random.default_rng(seed)
     W, H = size
     desk = np.zeros((H, W, 3), np.uint8)
     desk[:] = (60, 75, 95)
     desk = np.clip(desk + cv2.GaussianBlur(rng.normal(0, 18, (H, W)), (0, 0), 6)[..., None], 0, 255).astype(np.uint8)
-    tl = timeline(len(lines), fps, seed)
+    tl = timeline_more(len(lines), fps, seed) if jack else timeline(len(lines), fps, seed)
+    move_at = len(tl) // 2  # the camera swings away and back over about a second
     vw = cv2.VideoWriter(path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
     sh, sw = _screen(lines, 0, None).shape[:2]
     # Tablet corners in the camera frame (seen slightly from below and the side).
     base = np.float32([[W * 0.16, H * 0.06], [W * 0.86, H * 0.10], [W * 0.84, H * 0.95], [W * 0.18, H * 0.92]])
+    if jack:  # tablet smaller in the frame
+        c0 = base.mean(axis=0)
+        base = ((base - c0) * 0.78 + c0).astype(np.float32)
     src = np.float32([[0, 0], [sw, 0], [sw, sh], [0, sh]])
     ph = rng.uniform(0, 6.28, 6)
     prev = None
@@ -95,6 +117,10 @@ def write_terminal_video(path: str, lines: list[str], size=(2560, 1440), fps: fl
         dx = 9 * np.sin(2 * np.pi * 0.7 * s + ph[0]) + 5 * np.sin(2 * np.pi * 1.9 * s + ph[1])
         dy = 9 * np.sin(2 * np.pi * 0.5 * s + ph[2]) + 5 * np.sin(2 * np.pi * 2.3 * s + ph[3])
         ang = np.deg2rad(0.8 * np.sin(2 * np.pi * 0.4 * s + ph[4]))
+        if jack and move_at <= k < move_at + int(fps):
+            u = (k - move_at) / fps  # 0..1: swing right and back
+            dx += 700 * np.sin(np.pi * u)
+            dy += 150 * np.sin(np.pi * u)
         c = base.mean(axis=0)
         R = np.array([[np.cos(ang), -np.sin(ang)], [np.sin(ang), np.cos(ang)]])
         dst = ((base - c) @ R.T + c + [dx, dy]).astype(np.float32)
@@ -105,7 +131,7 @@ def write_terminal_video(path: str, lines: list[str], size=(2560, 1440), fps: fl
         if prev is not None:
             v = float(np.hypot(dx - prev[0], dy - prev[1]))
             if v > 1.5:
-                ks = int(min(v * 1.5, 15)) | 1
+                ks = int(min(v * 1.5, 61)) | 1
                 frame = cv2.blur(frame, (ks, 1)) if abs(dx - prev[0]) > abs(dy - prev[1]) else cv2.blur(frame, (1, ks))
         prev = (dx, dy)
         frame = np.clip(frame + rng.normal(0, 3, frame.shape), 0, 255).astype(np.uint8)

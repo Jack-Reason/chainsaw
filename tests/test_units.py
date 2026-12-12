@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from scroll2text.cli import main
-from scroll2text.frames import estimate_skew, text_lines
+from scroll2text.frames import _features, _match, estimate_skew, text_lines
 from scroll2text.merge import Document
 from scroll2text.tesseract import read_tsv
 from synth import make_lines, make_scene, render_page
@@ -83,3 +83,16 @@ def test_missing_tesseract_is_reported(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(shutil, "which", lambda *_: None)
     assert main([str(path), "--engine", "tesseract"]) == 3
     assert "not found" in caplog.text
+
+
+def test_page_turned_in_place_is_not_the_same_view():
+    # `more` replaces the text without moving the window: matching only the
+    # title bar and a few repeated glyphs must not count as the same view.
+    from terminal import _screen, terminal_lines
+
+    lines = terminal_lines(120, seed=1)
+    a = cv2.cvtColor(_screen(lines, 0, "--More--(10%)"), cv2.COLOR_BGR2GRAY)
+    b = cv2.cvtColor(_screen(lines, 44, "--More--(40%)"), cv2.COLOR_BGR2GRAY)
+    shifted = np.roll(a, 5, axis=1)
+    assert _match(_features(a), _features(shifted)) is not None
+    assert _match(_features(a), _features(b)) is None

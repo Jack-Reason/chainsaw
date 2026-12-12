@@ -107,3 +107,33 @@ def test_thin_overlap_trusted_when_tracking_says_adjacent():
     d.add(a)
     d.add(b, adjacent=True)
     assert d.gaps == 0 and len(d.lines) == 25
+
+
+_WORDS = "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar".split()
+
+
+def _numbered(a, b):
+    import random
+
+    rng = random.Random(7)
+    lines = [" ".join(rng.choice(_WORDS) for _ in range(6)) for _ in range(b)]
+    return lines[a:b]
+
+
+def test_end_shown_first_moves_to_the_end():
+    # `cat` shows the file's end first; paging with `more` then starts at the top.
+    d = Document(MergeOptions())
+    d.add("\n".join(_numbered(40, 60)))
+    d.add("\n".join(_numbered(0, 20)))  # no overlap: a gap
+    d.add("\n".join(_numbered(18, 38)))
+    d.add("\n".join(_numbered(30, 45)))  # reaches the block read first
+    assert d.text().splitlines() == _numbered(0, 60)
+    assert d.gaps == 0
+
+
+def test_block_read_again_later_is_dropped():
+    d = Document(MergeOptions())
+    d.add("\n".join(_numbered(20, 30)))
+    d.add("\n".join(_numbered(0, 15)))
+    d.add("\n".join(_numbered(13, 40)))
+    assert d.text().splitlines() == _numbered(0, 40)

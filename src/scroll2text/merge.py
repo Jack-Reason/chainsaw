@@ -149,6 +149,7 @@ class Document:
     lines: list[str] = field(default_factory=list)
     gaps: int = 0
     quality: list[float | None] = field(default_factory=list)  # per line, if the reader gives one
+    breaks: list[int] = field(default_factory=list)  # where each block after a gap starts in ``lines``
 
     def add(self, text: str, quality: list[float | None] | None = None, adjacent: bool = False) -> int:
         """Merge one frame's transcription. Returns the number of lines appended.
@@ -199,6 +200,7 @@ class Document:
             if self.opts.gap_marker is not None:
                 self.lines += ["", self.opts.gap_marker, ""]
                 self.quality += [None, None, None]
+            self.breaks.append(len(self.lines))
             self.lines += new
             self.quality += q
             return len(new)
@@ -239,6 +241,82 @@ class Document:
         self.quality += q[last_n + 1 :]
         return len(rest)
 
+    # -- blocks -----------------------------------------------------------
+
+    def _blocks(self) -> list[tuple[list[str], list[float | None]]]:
+        marker = 0 if self.opts.gap_marker is None else 3
+        if len(self.quality) != len(self.lines):
+            self.quality = [None] * len(self.lines)
+        self.breaks = [b for b in self.breaks if b <= len(self.lines)]
+        starts = [0] + self.breaks
+        ends = [b - marker for b in self.breaks] + [len(self.lines)]
+        return [(self.lines[a:b], self.quality[a:b]) for a, b in zip(starts, ends)]
+
+    def _set_blocks(self, blocks: list[tuple[list[str], list[float | None]]]) -> None:
+        self.lines, self.quality, self.breaks = [], [], []
+        for i, (lines, q) in enumerate(blocks):
+            if i:
+                if self.opts.gap_marker is not None:
+                    self.lines += ["", self.opts.gap_marker, ""]
+                    self.quality += [None, None, None]
+                self.breaks.append(len(self.lines))
+            self.lines += lines
+            self.quality += q
+        self.gaps = len(self.breaks)
+
+    def stitch(self) -> None:
+        """Reorder blocks that were read out of order.
+
+        A block that couldn't be placed when it was read (say a file's end,
+        shown before the reader paged through it from the top) may turn out
+        to continue where the text now ends: move it there. A block that the
+        last one turns out to contain entirely is a repeat: drop it.
+        """
+        changed = True
+        while changed and self.breaks:
+            changed = False
+            blocks = self._blocks()
+            last, lq = blocks[-1]
+            for b, (lines, q) in enumerate(blocks[:-1]):
+                if not any(x.strip() for x in lines):
+                    continue
+                al = align(last, lines, self.opts)
+                if al is None:
+                    continue
+                first_t, first_n = al.pairs[0]
+                last_t, last_n = al.pairs[-1]
+                if first_n > self.opts.max_dangling:
+                    continue
+                if len(last) - 1 - last_t <= self.opts.max_dangling:
+                    log.info("text read earlier continues the end; moving %d lines there", len(lines))
+                    last = last[: last_t + 1] + lines[last_n + 1 :]
+                    lq = lq[: last_t + 1] + q[last_n + 1 :]
+                elif last_n < len(lines) - 1 - self.opts.max_dangling:
+                    continue  # partial overlap in the middle: leave it alone
+                else:
+                    log.info("dropping %d lines read again later", len(lines))
+                blocks = blocks[:b] + blocks[b + 1 : -1] + [(last, lq)]
+                self._set_blocks(blocks)
+                changed = True
+                break
+            if changed:
+                continue
+            # Neighbours whose junction overlaps after all (a frame that also
+            # matched text far back was set apart): join them.
+            for b in range(len(blocks) - 1):
+                (x, xq), (y, yq) = blocks[b], blocks[b + 1]
+                al = align(x, y, self.opts)
+                if al is None:
+                    continue
+                last_t, last_n = al.pairs[-1]
+                if al.pairs[0][1] <= self.opts.max_dangling and len(x) - 1 - last_t <= self.opts.max_dangling:
+                    log.info("joining blocks that overlap after all")
+                    joined = (x[: last_t + 1] + y[last_n + 1 :], xq[: last_t + 1] + yq[last_n + 1 :])
+                    self._set_blocks(blocks[:b] + [joined] + blocks[b + 2 :])
+                    changed = True
+                    break
+
     def text(self) -> str:
+        self.stitch()
         out = "\n".join(self.lines).strip("\n")
         return re.sub(r"\n{3,}", "\n\n", out) + "\n" if out else ""

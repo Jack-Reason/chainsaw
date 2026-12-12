@@ -249,10 +249,14 @@ def _features(gray: np.ndarray) -> _Feats | None:
     kp, des = _ORB.detectAndCompute(gray, None)
     if des is None or len(kp) < _MIN_INLIERS:
         return None
-    return _Feats(np.float32([k.pt for k in kp]), des, cv2.GaussianBlur(gray, (0, 0), 1.5))
+    # Compare glyphs, not pixels: around a small screen, a static desk would
+    # otherwise make a page change look like the same view.
+    return _Feats(np.float32([k.pt for k in kp]), des, cv2.GaussianBlur(_glyph_mask(gray), (0, 0), 2.0))
 
 
 _MIN_AGREEMENT = 0.45  # normalised correlation of the overlap needed to accept a match
+_SURE_AGREEMENT = 0.75  # below this, a match also needs plenty of inliers
+_PHASE_AGREEMENT = 0.6  # the same check for a translation found by phase correlation
 
 
 def _agreement(H: np.ndarray, a: _Feats, b: _Feats) -> float:
@@ -322,7 +326,9 @@ def _match(a: _Feats | None, b: _Feats | None) -> tuple[np.ndarray, int] | None:
     H = _regularise(H, src[keep], dst[keep], b.img.shape[1])
     agree = _agreement(H, a, b)
     log.debug("match: %d/%d inliers, agreement %.2f", inliers, len(good), agree)
-    if agree < _MIN_AGREEMENT:
+    if agree < _MIN_AGREEMENT or (agree < _SURE_AGREEMENT and inliers < 2 * _MIN_INLIERS):
+        # A few inliers with middling agreement is what two different pages
+        # of the same screen give: same window chrome, different text.
         return None
     return H, inliers
 
@@ -551,7 +557,11 @@ class _Selector:
                 # means the camera is looking at something else).
                 (dx, dy), resp = cv2.phaseCorrelate(r.small.astype(np.float32), s.small.astype(np.float32),
                                                     self._window(s.small.shape))
-                if resp >= self.opts.min_response:
+                agree = _agreement(_translation(-dx, -dy), s.feats, r.feats) \
+                    if s.feats is not None and r.feats is not None else 1.0
+                log.debug("frame %d: phase shift (%.1f, %.1f), response %.2f, agreement %.2f",
+                          s.index, dx, dy, resp, agree)
+                if resp >= self.opts.min_response and agree >= _PHASE_AGREEMENT:
                     self.blind_run += 1
                     return r.H @ _translation(-dx, -dy), a
         if texty and self.library and not (a is not None and not self.segments[a.segment].emitted):

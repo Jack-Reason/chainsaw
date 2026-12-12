@@ -26,7 +26,9 @@ coming back are all handled.
    and a RANSAC homography, and each match is checked by comparing the
    overlapping pixels. This measures scrolling separately from hand shake,
    rotation and keystone tilt. Fast, blurred swipes fall back to phase
-   correlation.
+   correlation. A page turned in place (`more`, `less`, a page-down key) keeps
+   the window frame but changes the text, so it fails that check and starts
+   a new keyframe rather than passing for the same view.
 3. **Pick keyframes.** Every time the content has moved about half a screen,
    the sharpest frame from that stretch is kept. Keyframes are **straightened**:
    warped into page coordinates, and deskewed against their own text lines so
@@ -56,6 +58,10 @@ coming back are all handled.
    covers coming back to an earlier place: nothing is appended until the view
    moves past the end. If a frame matches nothing at all (for example, you
    scrolled too fast), a `[…]` marker is inserted and you get a warning.
+   At the end, blocks read out of order are put right. Say `cat` showed the
+   end of a file before you paged through it from the top: when the text
+   reaches that end, the block read first moves there. A block that later
+   text turns out to contain is dropped.
 
 ## Which engine?
 
