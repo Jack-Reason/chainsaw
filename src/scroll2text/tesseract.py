@@ -22,10 +22,8 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 
-from .frames import text_lines
+from .frames import probe_text
 from .ocr import ReaderError
-
-_ANALYSIS_WIDTH = 480
 
 
 @dataclass
@@ -69,12 +67,10 @@ class TesseractReader:
         h, w = gray.shape
         if np.median(gray) < 110:
             gray = 255 - gray  # dark mode: Tesseract wants dark text on light
-        small = cv2.resize(gray, (_ANALYSIS_WIDTH, max(16, round(h * _ANALYSIS_WIDTH / w))),
-                           interpolation=cv2.INTER_AREA)
-        found = text_lines(small)
+        width, found = probe_text(gray)
         if found:
             # Blob thickness ~ the height of a line of glyphs, at analysis scale.
-            thick = float(np.median([t for _, _, t in found])) * w / _ANALYSIS_WIDTH
+            thick = float(np.median([t for _, _, t in found])) * w / width
             scale = float(np.clip(self.cfg.line_height / max(thick, 1.0), 0.4, 4.0))
         else:
             scale = 1.0

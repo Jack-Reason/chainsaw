@@ -56,9 +56,11 @@ def _line_score(a: str, b: str, opts: MergeOptions) -> float:
     # identical lines (list items, line numbers, table rows).
     if sim < 100 and _DIGITS.findall(a) != _DIGITS.findall(b):
         score *= 0.3
-    # Short lines ("}", "1.", "OK") match by accident; trust them less.
+    # Short lines ("}", "1.", "OK", "You said:") match by accident; trust them less.
     if min(len(a), len(b)) < 6:
-        score *= 0.4
+        score *= 0.2
+    elif min(len(a), len(b)) < _LONG:
+        score *= 0.5
     return max(score, 0.25)
 
 
@@ -118,9 +120,20 @@ def align(tail: list[str], new: list[str], opts: MergeOptions, adjacent: bool = 
     return _Alignment(best, pairs)
 
 
+_LONG = 12  # lines shorter than this ("You said:", "OK", "}") prove little
+
+
 def _convincing(pairs: list[tuple[int, int]], a: list[str], b: list[str], opts: MergeOptions) -> bool:
-    """Is this alignment real evidence of overlap, rather than a coincidence?"""
-    good = [(i, j) for i, j in pairs if len(a[i]) >= 6 and fuzz.ratio(a[i], b[j]) >= opts.confident]
+    """Is this alignment real evidence of overlap, rather than a coincidence?
+
+    Only long lines that occur once in the tail count: short or repeated
+    lines (prompts, separators, "You said:") match all over the place.
+    """
+    counts: dict[str, int] = {}
+    for x in a:
+        counts[x] = counts.get(x, 0) + 1
+    good = [(i, j) for i, j in pairs
+            if len(a[i]) >= _LONG and counts[a[i]] == 1 and fuzz.ratio(a[i], b[j]) >= opts.confident]
     if len(good) >= 2:
         return True
     # A single line only counts if it is long and (nearly) identical, or if the

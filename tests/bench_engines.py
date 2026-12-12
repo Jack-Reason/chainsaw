@@ -75,6 +75,9 @@ def main_(argv=None) -> None:
     p.add_argument("--seeds", type=int, default=2)
     p.add_argument("--scenarios", default=",".join(SCENARIOS))
     p.add_argument("--engines", default="vision,vision+typos,tesseract")
+    p.add_argument("--terminal", action="store_true",
+                   help="also run Tesseract on the terminal stand-in (2.5K video of small dark-mode text "
+                   "with page jumps; slow to render)")
     a = p.parse_args(argv)
     logging.basicConfig(level=logging.ERROR)
     engines = a.engines.split(",")
@@ -93,18 +96,32 @@ def main_(argv=None) -> None:
                     got, n, dt = run(video, eng.split("+")[0], url)
                     rows.append((name, seed, eng, score(got, lines), n, dt))
 
+    if a.terminal and shutil.which("tesseract"):
+        from terminal import terminal_lines, write_terminal_video
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / "terminal.mp4"
+            lines = terminal_lines()
+            write_terminal_video(str(video), lines)
+            got, n, dt = run(video, "tesseract", None)
+            rows.append(("terminal", 0, "tesseract", score(got, lines), n, dt))
+        names = a.scenarios.split(",") + ["terminal"]
+    else:
+        names = a.scenarios.split(",")
+
     print("| scenario | engine | CER | lines exact | missing | extra | keyframes | seconds |")
     print("|---|---|---:|---:|---:|---:|---:|---:|")
-    for name in a.scenarios.split(","):
+    for name in names:
         for eng in engines:
             rs = [r for r in rows if r[0] == name and r[2] == eng]
             k = len(rs)
+            if not k:
+                continue
             avg = lambda key: sum(r[3][key] for r in rs) / k  # noqa: E731
             print(f"| {name} | {eng} | {avg('cer'):.2%} | {avg('exact'):.1%} | {avg('missing'):.1f} | "
                   f"{avg('extra'):.1f} | {sum(r[4] for r in rs) / k:.1f} | {sum(r[5] for r in rs) / k:.1f} |")
     print()
     for eng in engines:
-        rs = [r for r in rows if r[2] == eng]
+        rs = [r for r in rows if r[2] == eng and r[0] != "terminal"]
         print(f"overall {eng}: CER {sum(r[3]['cer'] for r in rs) / len(rs):.2%}, "
               f"lines exact {sum(r[3]['exact'] for r in rs) / len(rs):.1%}")
 

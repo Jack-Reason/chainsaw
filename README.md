@@ -16,7 +16,9 @@ coming back are all handled.
 ## How it works
 
 1. **Check each frame.** The video is sampled (6 fps by default). A quick
-   detector looks for lines of text. Frames without text (the camera points
+   detector looks for lines of text. The analysis resolution adapts to the
+   text size, so small text in a 4K frame (a tablet across the desk) is
+   found too. Frames without text (the camera points
    at the desk, the screen dims, a blank page) are skipped. Frames much
    blurrier than their neighbours (mid-swipe, refocusing) are still used to
    follow the motion, but are never read.
@@ -45,8 +47,10 @@ coming back are all handled.
 6. **Stitch** the transcriptions together. Consecutive keyframes overlap, so
    the end of one transcription is lined up against the start of the next with
    a fuzzy line alignment. Small reading differences are tolerated, and no line
-   is duplicated. When tracking shows that two frames overlap, a thin overlap
-   is trusted. Where a line was read twice, the more confident reading wins
+   is duplicated. Only long lines that occur once count as evidence of
+   overlap. Short or repeated lines such as prompts, separators and
+   "You said:" match by coincidence. When tracking shows that two frames
+   overlap, a single long matching line is enough. Where a line was read twice, the more confident reading wins
    (Tesseract gives confidences); otherwise the longer reading wins. A frame
    that doesn't continue the text is looked for in the whole document. That
    covers coming back to an earlier place: nothing is appended until the view
@@ -61,7 +65,7 @@ they differ only in reading.
 - **Tesseract** is fast (a fraction of a second per frame on a CPU), needs
   no model server, and is very accurate on clean screen text: ordinary
   fonts, dark or light mode, one column. On the synthetic tests below it gets
-  0.04% of characters wrong.
+  0.03% of characters wrong.
 - **A vision model** copes better with unusual layouts and fonts, small or
   low-contrast text, and photos with glare. It also leaves out interface
   elements (toolbars, buttons) because the prompt asks it to. It needs a
@@ -89,29 +93,29 @@ and your hardware.
 
 | scenario | engine | CER | lines exact | missing | extra | keyframes | seconds |
 |---|---|---:|---:|---:|---:|---:|---:|
-| steady | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.7 | 2.4 |
-| steady | vision+typos | 0.46% | 85.0% | 0.0 | 0.0 | 13.7 | 2.4 |
-| steady | tesseract | 0.03% | 99.2% | 0.0 | 0.0 | 13.7 | 7.8 |
-| shaky | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.0 | 2.3 |
-| shaky | vision+typos | 0.49% | 84.2% | 0.0 | 0.0 | 13.0 | 2.4 |
-| shaky | tesseract | 0.07% | 97.9% | 0.0 | 0.0 | 13.0 | 7.4 |
-| jumpy | vision | 0.00% | 100.0% | 0.0 | 0.0 | 11.7 | 1.7 |
-| jumpy | vision+typos | 0.43% | 86.2% | 0.0 | 0.0 | 11.7 | 1.8 |
-| jumpy | tesseract | 0.03% | 99.2% | 0.0 | 0.0 | 11.7 | 6.4 |
-| blanks | vision | 0.00% | 100.0% | 0.0 | 0.0 | 12.7 | 2.2 |
-| blanks | vision+typos | 0.44% | 85.8% | 0.0 | 0.0 | 12.7 | 2.2 |
-| blanks | tesseract | 0.04% | 98.8% | 0.0 | 0.0 | 12.7 | 7.0 |
+| steady | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.7 | 2.5 |
+| steady | vision+typos | 0.46% | 85.0% | 0.0 | 0.0 | 13.7 | 2.5 |
+| steady | tesseract | 0.03% | 99.2% | 0.0 | 0.0 | 13.7 | 8.3 |
+| shaky | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.7 | 2.5 |
+| shaky | vision+typos | 0.48% | 84.6% | 0.0 | 0.0 | 13.7 | 2.5 |
+| shaky | tesseract | 0.07% | 97.9% | 0.0 | 0.0 | 13.7 | 8.2 |
+| jumpy | vision | 0.00% | 100.0% | 0.0 | 0.0 | 11.7 | 2.1 |
+| jumpy | vision+typos | 0.43% | 86.2% | 0.0 | 0.0 | 11.7 | 2.1 |
+| jumpy | tesseract | 0.03% | 99.2% | 0.0 | 0.0 | 11.7 | 7.2 |
+| blanks | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.0 | 2.5 |
+| blanks | vision+typos | 0.44% | 85.8% | 0.0 | 0.0 | 13.0 | 2.5 |
+| blanks | tesseract | 0.03% | 99.2% | 0.0 | 0.0 | 13.0 | 7.8 |
 | away | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.7 | 2.5 |
-| away | vision+typos | 0.46% | 85.0% | 0.0 | 0.0 | 13.7 | 2.5 |
-| away | tesseract | 0.01% | 99.6% | 0.0 | 0.0 | 13.7 | 8.0 |
-| away_back | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.7 | 2.8 |
-| away_back | vision+typos | 0.46% | 85.0% | 0.0 | 0.0 | 13.7 | 2.8 |
-| away_back | tesseract | 0.03% | 99.2% | 0.0 | 0.0 | 13.7 | 8.0 |
-| everything | vision | 0.00% | 100.0% | 0.0 | 0.0 | 12.0 | 2.2 |
-| everything | vision+typos | 0.43% | 86.2% | 0.0 | 0.0 | 12.0 | 2.2 |
-| everything | tesseract | 0.05% | 98.3% | 0.0 | 0.0 | 12.0 | 6.7 |
+| away | vision+typos | 0.46% | 85.0% | 0.0 | 0.0 | 13.7 | 2.6 |
+| away | tesseract | 0.01% | 99.6% | 0.0 | 0.0 | 13.7 | 8.4 |
+| away_back | vision | 0.00% | 100.0% | 0.0 | 0.0 | 13.7 | 3.1 |
+| away_back | vision+typos | 0.46% | 85.0% | 0.0 | 0.0 | 13.7 | 3.1 |
+| away_back | tesseract | 0.01% | 99.6% | 0.0 | 0.0 | 13.7 | 9.1 |
+| everything | vision | 0.00% | 100.0% | 0.0 | 0.0 | 11.7 | 2.4 |
+| everything | vision+typos | 0.42% | 86.7% | 0.0 | 0.0 | 11.7 | 2.3 |
+| everything | tesseract | 0.04% | 98.8% | 0.0 | 0.0 | 11.7 | 7.2 |
 
-Overall: `vision`: CER 0.00%, lines exact 100.0%; `vision+typos`: CER 0.45%, lines exact 85.4%; `tesseract`: CER 0.04%, lines exact 98.9%.
+Overall: `vision`: CER 0.00%, lines exact 100.0%; `vision+typos`: CER 0.45%, lines exact 85.5%; `tesseract`: CER 0.03%, lines exact 99.0%.
 
 CER is the character error rate of the whole text. "Missing" and "extra"
 count lines lost or added (duplicates, junk). "Seconds" is the whole run on a
@@ -231,7 +235,8 @@ Useful options:
 ```bash
 pip install -e '.[dev]'
 pytest                              # the Tesseract tests are skipped if it isn't installed
-python tests/bench_engines.py       # engine comparison table
+python tests/bench_engines.py       # engine comparison table (--terminal adds the small-text stand-in)
+SCROLL2TEXT_SLOW=1 pytest           # also the slow small-text / page-jump test
 ```
 
 The tests build synthetic scrolling videos with known text (`tests/synth.py`,

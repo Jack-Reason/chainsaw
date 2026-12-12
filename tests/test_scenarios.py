@@ -9,6 +9,7 @@ Tesseract OCR. tests/bench_engines.py prints the full comparison.
 
 from __future__ import annotations
 
+import os
 import shutil
 
 import pytest
@@ -78,3 +79,19 @@ def test_tesseract_is_accurate(name, videos, tmp_path):
     s = score(got, lines)
     assert s["missing"] == 0 and s["extra"] == 0, s
     assert s["cer"] < 0.01, s
+
+
+@pytest.mark.skipif(not has_tesseract or not os.environ.get("SCROLL2TEXT_SLOW"),
+                    reason="slow (renders a 2.5K video); set SCROLL2TEXT_SLOW=1")
+def test_terminal_small_text_and_page_jumps(tmp_path):
+    """Small light-on-dark text filling part of a wide frame, `cat` scrolling then
+    `more` page jumps, with repeated short lines ("You said:") that must not be
+    taken as overlap."""
+    from terminal import terminal_lines, write_terminal_video
+    lines = terminal_lines()
+    path = tmp_path / "terminal.mp4"
+    write_terminal_video(str(path), lines)
+    out = tmp_path / "out.txt"
+    assert main([str(path), "-o", str(out), "--engine", "tesseract", "-q"]) == 0
+    s = score(out.read_text().splitlines(), lines)
+    assert s["cer"] < 0.03 and s["missing"] <= 3, s

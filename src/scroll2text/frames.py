@@ -40,7 +40,9 @@ import numpy as np
 
 log = logging.getLogger(__name__)
 
-_ANALYSIS_WIDTH = 480  # px width used for detection and motion estimation
+_ANALYSIS_WIDTH = 480  # smallest px width used for detection and motion estimation
+_PROBE_WIDTHS = (480, 960, 1920)  # tried in turn until text lines are big enough to work with
+_MIN_LINE_PX = 6.0  # text-line thickness wanted at the analysis scale
 _START_TOLERANCE = 0.03  # max movement before the first keyframe of a segment (fraction of frame)
 _MAX_CANDIDATES = 12  # bounds memory: 4K frames are ~25 MB each
 _LIBRARY_SIZE = 40  # captured keyframes kept for relocalisation
@@ -189,6 +191,26 @@ def text_lines(gray: np.ndarray) -> list[tuple[float, float, float]]:
     return out
 
 
+def probe_text(gray: np.ndarray) -> tuple[int, list[tuple[float, float, float]]]:
+    """Find an analysis width at which text lines are big enough to measure.
+
+    Small text in a wide frame (a 4K video of a tablet showing a terminal)
+    vanishes at 480 px; large text doesn't need more. Returns the width and
+    the lines found there (empty if no text at any width).
+    """
+    h, w = gray.shape
+    widths = [x for x in _PROBE_WIDTHS if x < w] + [w]
+    found: tuple[int, list] = (widths[0], [])
+    for x in widths:
+        small = gray if x == w else cv2.resize(gray, (x, max(16, round(h * x / w))), interpolation=cv2.INTER_AREA)
+        lines = text_lines(small)
+        if len(lines) >= 2:
+            found = (x, lines)
+            if np.median([t for _, _, t in lines]) >= _MIN_LINE_PX:
+                break
+    return found
+
+
 def estimate_skew(gray: np.ndarray, limit: float = 10.0) -> float:
     """Rotation (degrees, OpenCV convention) that makes text lines horizontal.
 
@@ -253,7 +275,7 @@ def _agreement(H: np.ndarray, a: _Feats, b: _Feats) -> float:
     return float((x * y).sum() / d) if d > 0 else 0.0
 
 
-def _plausible(H: np.ndarray) -> bool:
+def _plausible(H: np.ndarray, width: int = _ANALYSIS_WIDTH) -> bool:
     """Reject homographies that a hand-held phone filming a screen can't produce."""
     if abs(H[2, 2]) < 1e-9:
         return False
@@ -265,7 +287,8 @@ def _plausible(H: np.ndarray) -> bool:
     s = np.linalg.svd(A, compute_uv=False)
     if s[0] / max(s[1], 1e-9) > 1.25:
         return False
-    return abs(H[2, 0]) < 1.5e-3 and abs(H[2, 1]) < 1.5e-3
+    k = width / _ANALYSIS_WIDTH  # perspective terms scale with 1 / image size
+    return abs(H[2, 0]) * k < 1.5e-3 and abs(H[2, 1]) * k < 1.5e-3
 
 
 def _match(a: _Feats | None, b: _Feats | None) -> tuple[np.ndarray, int] | None:
@@ -292,11 +315,11 @@ def _match(a: _Feats | None, b: _Feats | None) -> tuple[np.ndarray, int] | None:
     H = np.vstack([A, [0, 0, 1]])
     if inliers >= 2 * _MIN_INLIERS:
         Hp, mask2 = cv2.findHomography(src[keep], dst[keep], cv2.RANSAC, 3.0)
-        if Hp is not None and mask2.sum() >= 0.8 * inliers and _plausible(Hp):
+        if Hp is not None and mask2.sum() >= 0.8 * inliers and _plausible(Hp, b.img.shape[1]):
             H = Hp / Hp[2, 2]
-    if not _plausible(H):
+    if not _plausible(H, b.img.shape[1]):
         return None
-    H = _regularise(H, src[keep], dst[keep])
+    H = _regularise(H, src[keep], dst[keep], b.img.shape[1])
     agree = _agreement(H, a, b)
     log.debug("match: %d/%d inliers, agreement %.2f", inliers, len(good), agree)
     if agree < _MIN_AGREEMENT:
@@ -304,7 +327,7 @@ def _match(a: _Feats | None, b: _Feats | None) -> tuple[np.ndarray, int] | None:
     return H, inliers
 
 
-def _regularise(H: np.ndarray, src: np.ndarray, dst: np.ndarray) -> np.ndarray:
+def _regularise(H: np.ndarray, src: np.ndarray, dst: np.ndarray, width: int = _ANALYSIS_WIDTH) -> np.ndarray:
     """Snap a nearly rigid transform to an exactly rigid one.
 
     Transforms are chained from keyframe to keyframe, so tiny estimation
@@ -314,7 +337,8 @@ def _regularise(H: np.ndarray, src: np.ndarray, dst: np.ndarray) -> np.ndarray:
     """
     A = H[:2, :2]
     det = float(np.linalg.det(A))
-    if det <= 0 or abs(np.sqrt(det) - 1) > 0.03 or abs(H[2, 0]) > 3e-4 or abs(H[2, 1]) > 3e-4:
+    p = np.abs(H[2, :2]) * width / _ANALYSIS_WIDTH
+    if det <= 0 or abs(np.sqrt(det) - 1) > 0.03 or p.max() > 3e-4:
         return H
     U, _, Vt = np.linalg.svd(A)
     R = U @ Vt
@@ -340,7 +364,7 @@ def _normalise(H: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
     if np.linalg.det(R) < 0:
         return H
     p = H[2, :2]
-    if np.abs(p).max() < 2e-4:
+    if np.abs(p).max() * w / _ANALYSIS_WIDTH < 2e-4:
         p = np.zeros(2)  # below a few degrees of keystone: estimation noise
     denom = float(p @ c[:2] + 1.0)
     t = target * denom - R @ c[:2]
@@ -400,8 +424,10 @@ class _Selector:
     next_segment: int = 0
     emitted: int = 0
     scale: float = 1.0  # small / full
-    extent: float = 1.0  # frame size along the scroll axis, analysis px
     pending_resync: bool = False
+    width: int | None = None  # analysis width, chosen from the text size
+    extent_px: float | None = None  # height of the text area (scroll axis), analysis px
+    width_seen: int | None = None
     blind_run: int = 0  # consecutive samples placed by phase correlation alone
 
     # -- geometry ---------------------------------------------------------
@@ -410,6 +436,23 @@ class _Selector:
         h, w = shape
         c = H @ np.array([w / 2.0, h / 2.0, 1.0])
         return float(c[self.axis] / c[2] - (h if self.axis == 1 else w) / 2.0)
+
+    @property
+    def extent(self) -> float:
+        return self.extent_px or 1.0
+
+    def _measure_text_area(self, lines: list[tuple[float, float, float]], frame_extent: float) -> None:
+        """Measure scrolling against the text area, not the whole frame: when
+        the screen fills only part of the picture, half a frame would be
+        nearly a whole screen of text."""
+        if self.axis != 1 or len(lines) < 3:
+            self.extent_px = frame_extent
+            return
+        ys = sorted(cy for cy, _, _ in lines)
+        thick = float(np.median([t for _, _, t in lines]))
+        span = ys[-1] - ys[0] + 2 * thick
+        self.extent_px = float(np.clip(span, 0.3 * frame_extent, frame_extent))
+        log.debug("text area is %.0f%% of the frame height", 100 * self.extent_px / frame_extent)
 
     def _travel(self, s: _Sample) -> float:
         return abs(s.pos - self.anchor.pos) / self.extent
@@ -585,11 +628,22 @@ class _Selector:
     def feed(self, idx: int, t: float, frame: np.ndarray) -> Iterator[Keyframe]:
         gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY) if frame.ndim == 3 else frame
         h, w = gray.shape
-        self.scale = _ANALYSIS_WIDTH / w
-        small = cv2.resize(gray, (_ANALYSIS_WIDTH, max(16, round(h * self.scale))), interpolation=cv2.INTER_AREA)
-        self.extent = float(small.shape[0] if self.axis == 1 else small.shape[1])
-
-        n_lines = len(text_lines(small))
+        if self.width is None:
+            # Settle the analysis scale on the first frames that show text.
+            width, lines = probe_text(gray)
+            if lines:
+                self.width = width
+                log.debug("analysing at %d px wide", width)
+        else:
+            width, lines = self.width, None
+        self.scale = width / w
+        small = gray if width == w else cv2.resize(gray, (width, max(16, round(h * self.scale))),
+                                                  interpolation=cv2.INTER_AREA)
+        frame_extent = float(small.shape[0] if self.axis == 1 else small.shape[1])
+        if self.extent_px is None or self.width_seen != width:
+            self.extent_px, self.width_seen = frame_extent, width
+        found = lines if lines is not None else text_lines(small)
+        n_lines = len(found)
         texty = n_lines >= self.opts.min_text_lines
         s = _Sample(idx, t, frame, small, _features(small) if texty else None, _sharpness(small))
         if texty:
@@ -617,6 +671,7 @@ class _Selector:
                 self.prev = s
                 return
             self._start_segment(s)
+            self._measure_text_area(found, frame_extent)
         else:
             s.H, s.segment = placed[0], placed[1].segment
             s.pos = self._position(s.H, small.shape)
