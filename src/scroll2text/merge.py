@@ -62,8 +62,11 @@ def _line_score(a: str, b: str, opts: MergeOptions) -> float:
     return max(score, 0.25)
 
 
-def align(tail: list[str], new: list[str], opts: MergeOptions) -> _Alignment | None:
-    """Best local alignment of ``tail`` (end of document) against ``new``."""
+def align(tail: list[str], new: list[str], opts: MergeOptions, adjacent: bool = False) -> _Alignment | None:
+    """Best local alignment of ``tail`` (end of document) against ``new``.
+
+    ``adjacent``: the frames are known to overlap (from tracking), so a single
+    confident line at the end of the tail is enough evidence."""
     a = [_norm(x) for x in tail]
     b = [_norm(x) for x in new]
     n, m = len(a), len(b)
@@ -105,8 +108,13 @@ def align(tail: list[str], new: list[str], opts: MergeOptions) -> _Alignment | N
         else:
             j -= 1
     pairs.reverse()
-    if not pairs or not _convincing(pairs, a, b, opts):
+    if not pairs:
         return None
+    if not _convincing(pairs, a, b, opts):
+        at_end = pairs[-1][0] >= n - 1 - opts.max_dangling
+        if not (adjacent and at_end and any(
+                len(a[i]) >= 6 and fuzz.ratio(a[i], b[j]) >= opts.confident for i, j in pairs)):
+            return None
     return _Alignment(best, pairs)
 
 
@@ -127,52 +135,85 @@ class Document:
     opts: MergeOptions = field(default_factory=MergeOptions)
     lines: list[str] = field(default_factory=list)
     gaps: int = 0
+    quality: list[float | None] = field(default_factory=list)  # per line, if the reader gives one
 
-    def add(self, text: str) -> int:
-        """Merge one frame's transcription. Returns the number of lines appended."""
+    def add(self, text: str, quality: list[float | None] | None = None, adjacent: bool = False) -> int:
+        """Merge one frame's transcription. Returns the number of lines appended.
+
+        ``quality`` optionally gives a confidence for each line of ``text``
+        (as Tesseract does); where a line was read twice, the more confident
+        reading wins. Without it, the longer reading wins. ``adjacent`` says
+        the frame is known to overlap the previous one (see ``align``).
+        """
         new = text.splitlines()
+        q = list(quality) if quality is not None and len(quality) == len(new) else [None] * len(new)
         # Trim blank lines at the edges: they carry no alignment signal.
         while new and not new[0].strip():
             new.pop(0)
+            q.pop(0)
         while new and not new[-1].strip():
             new.pop()
+            q.pop()
         if not new:
             return 0
+        if len(self.quality) != len(self.lines):
+            self.quality = [None] * len(self.lines)
         if not self.lines:
-            self.lines = list(new)
+            self.lines, self.quality = list(new), q
             return len(new)
 
         start = max(0, len(self.lines) - self.opts.tail_window)
         tail = self.lines[start:]
-        al = align(tail, new, self.opts)
+        al = align(tail, new, self.opts, adjacent)
+        if al is None and start > 0:
+            # After an interruption the camera may come back to text read
+            # long ago: look for it in the whole document.
+            start, tail = 0, self.lines
+            al = align(tail, new, self.opts)
         if al is None:
             self.gaps += 1
             log.warning("no overlap with previous frame; text may be missing here")
             if self.opts.gap_marker is not None:
                 self.lines += ["", self.opts.gap_marker, ""]
+                self.quality += [None, None, None]
             self.lines += new
+            self.quality += q
             return len(new)
 
-        # Where the same line was read twice, keep the longer reading: the
-        # earlier one may have been clipped at the frame edge.
+        # Where the same line was read twice, keep the more confident
+        # reading if the reader says, else the longer one: the earlier one may
+        # have been clipped at the frame edge.
         for ti, nj in al.pairs:
-            old = self.lines[start + ti]
-            if len(new[nj].strip()) > len(old.strip()):
-                self.lines[start + ti] = new[nj]
+            k = start + ti
+            old, oq = self.lines[k], self.quality[k]
+            if oq is not None and q[nj] is not None:
+                better = q[nj] > oq
+            else:
+                better = len(new[nj].strip()) > len(old.strip())
+            if better:
+                self.lines[k], self.quality[k] = new[nj], q[nj]
 
         last_t, last_n = al.pairs[-1]
         rest = new[last_n + 1 :]
         dangling = len(tail) - 1 - last_t
         if not rest:
             return 0  # nothing new (no movement, or scrolled back up)
+        if dangling > self.opts.max_dangling and dangling >= len(rest):
+            # The frame lies inside text already read (the camera came back to
+            # an earlier place); what doesn't match there is misreading, not
+            # new text.
+            log.info("frame matches text read %d lines before the end; nothing new", dangling)
+            return 0
         if dangling > 0:
             if dangling <= self.opts.max_dangling:
                 # A line or two after the overlap that the new frame doesn't
                 # have: almost always a half-visible line misread last time.
                 del self.lines[start + last_t + 1 :]
+                del self.quality[start + last_t + 1 :]
             else:
                 log.info("frame diverges %d lines before the end; appending after", dangling)
         self.lines += rest
+        self.quality += q[last_n + 1 :]
         return len(rest)
 
     def text(self) -> str:

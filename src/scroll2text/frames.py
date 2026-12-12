@@ -47,7 +47,7 @@ _LIBRARY_SIZE = 40  # captured keyframes kept for relocalisation
 _LIBRARY_SEARCH = 20  # how many of them to try per lost frame
 _MIN_INLIERS = 15
 _SHARP_HISTORY = 18  # samples of sharpness history (~3 s at 6 fps)
-_LAST_RESORT = 0.8  # travel at which a blurred frame is taken rather than none
+_LAST_RESORT = 0.8  # wait for a sharp frame up to this travel; beyond it, settle for blur
 _MAX_BLIND = 4  # samples in a row that may be tracked by phase correlation alone
 
 
@@ -392,6 +392,7 @@ class _Selector:
     ref: _Sample | None = None  # last tracked sample
     prev: _Sample | None = None  # previous text sample, tracked or not
     candidates: list[_Sample] = field(default_factory=list)
+    soft: list[_Sample] = field(default_factory=list)  # blurred samples past the window start
     prev_good: _Sample | None = None  # last sharp tracked sample (fallback for jumps)
     library: deque = field(default_factory=lambda: deque(maxlen=_LIBRARY_SIZE))
     segments: dict[int, _Segment] = field(default_factory=dict)
@@ -401,7 +402,6 @@ class _Selector:
     scale: float = 1.0  # small / full
     extent: float = 1.0  # frame size along the scroll axis, analysis px
     pending_resync: bool = False
-    last_text: _Sample | None = None  # last tracked sample showing text
     blind_run: int = 0  # consecutive samples placed by phase correlation alone
 
     # -- geometry ---------------------------------------------------------
@@ -459,7 +459,7 @@ class _Selector:
         s.H, s.segment = R, seg
         s.pos = self._position(R, s.small.shape)
         self.anchor = _Anchor(s.feats, R, seg, s.pos)
-        self.candidates = []
+        self.candidates, self.soft = [], []
         self.prev_good = None
         self.pending_resync = seg > 0
         log.debug("frame %d: new tracking segment %d (skew %.1f°)", s.index, seg, angle)
@@ -546,6 +546,7 @@ class _Selector:
         self.library.append(self.anchor)
         self.candidates = [c for c in self.candidates
                            if c.index > best.index and self._travel(c) >= self.advance * 0.5]
+        self.soft = [c for c in self.soft if c.index > best.index and self._travel(c) >= self.advance * 0.5]
         if self.prev_good is not None and self.prev_good.index <= best.index:
             self.prev_good = None
         if silent:
@@ -577,7 +578,7 @@ class _Selector:
         furthest = max(self._travel(c) for c in pool)
         pool = [c for c in pool if self._travel(c) >= furthest - 0.1]
         kf = self._emit(pool)
-        self.candidates, self.prev_good = [], None
+        self.candidates, self.soft, self.prev_good = [], [], None
         if kf is not None:
             yield kf
 
@@ -602,7 +603,7 @@ class _Selector:
         if placed is not None and placed[1] is not self.anchor:
             yield from self._flush_pending()  # relocated elsewhere
             self.anchor = placed[1]
-            self.candidates, self.prev_good, self.pending_resync = [], None, False
+            self.candidates, self.soft, self.prev_good, self.pending_resync = [], [], None, False
         if placed is None:
             if texty or self.prev is not None:
                 yield from self._flush_pending()
@@ -622,8 +623,6 @@ class _Selector:
         self.ref = self.prev = s
         if not texty:
             return  # tracked through blur, but never a keyframe
-        before, self.last_text = self.last_text, s
-
         first = not self.segments[s.segment].emitted
         lower = 0.0 if first else self.advance * 0.5
         upper = _START_TOLERANCE if first else self.advance
@@ -633,6 +632,8 @@ class _Selector:
                 # Drop the blurriest older candidate (never the newest).
                 worst = min(self.candidates[:-1], key=lambda c: c.sharpness)
                 self.candidates.remove(worst)
+        elif self._travel(s) >= lower:
+            self.soft = (self.soft + [s])[-6:]
 
         while self._travel(s) >= upper:
             pool = [c for c in self.candidates if lower <= self._travel(c) <= upper]
@@ -642,13 +643,15 @@ class _Selector:
                 pg = self.prev_good
                 if pg is not None and self._travel(pg) >= max(lower, 0.1):
                     pool = [pg]
-                elif not sharp and self._travel(s) < _LAST_RESORT:
-                    break  # wait for a sharper view while there is still overlap
-                elif (self._travel(s) > 0.9 and before is not None and before.segment == s.segment
-                      and max(lower, 0.1) <= self._travel(before) < self._travel(s)):
-                    pool = [before]  # blurred, but it still overlaps what was read
-                else:
+                elif self._travel(s) < _LAST_RESORT:
+                    if not sharp:
+                        break  # wait for a sharper view while there is still overlap
                     pool = [s]
+                else:
+                    # Overshot without a sharp frame: the least blurred view
+                    # that still overlaps what was read beats a gap.
+                    pool = [c for c in self.soft + [s] if max(lower, 0.1) <= self._travel(c) <= _LAST_RESORT]
+                    pool = pool or [s]
             kf = self._emit(pool)
             if kf is not None:
                 yield kf

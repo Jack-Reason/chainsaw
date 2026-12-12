@@ -15,7 +15,8 @@ import cv2
 from . import __version__
 from .frames import FrameOptions, select_keyframes, video_info
 from .merge import Document, MergeOptions
-from .ocr import DEFAULT_PROMPT, ModelConfig, ModelError, VisionModel
+from .ocr import DEFAULT_PROMPT, ModelConfig, ReaderError, VisionModel
+from .tesseract import TesseractConfig, TesseractReader
 
 log = logging.getLogger("scroll2text")
 
@@ -34,13 +35,18 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="scroll2text",
         description="Extract the text from a phone video of text scrolling on a screen, "
-        "using a vision model running locally (Ollama, LM Studio, llama.cpp, MLX...).",
+        "using a vision model running locally (Ollama, LM Studio, llama.cpp, MLX...) or Tesseract OCR.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     p.add_argument("video", help="input video (.MOV/.MP4 from an iPhone, or anything OpenCV can read)")
     p.add_argument("-o", "--output", help="output text file (default: <video name>.txt next to the video; '-' for stdout)")
 
-    m = p.add_argument_group("model")
+    p.add_argument("-e", "--engine", choices=["vision", "tesseract"],
+                   default=os.environ.get("SCROLL2TEXT_ENGINE", "vision"),
+                   help="how to read each frame: a local vision model, or the Tesseract OCR engine "
+                   "(no model server needed; env SCROLL2TEXT_ENGINE)")
+
+    m = p.add_argument_group("vision model (--engine vision)")
     m.add_argument("-m", "--model", default=os.environ.get("SCROLL2TEXT_MODEL", "qwen2.5vl:7b"),
                    help="vision model name as known to the server (env SCROLL2TEXT_MODEL)")
     m.add_argument("--base-url", default=os.environ.get("SCROLL2TEXT_BASE_URL", "http://localhost:11434/v1"),
@@ -53,6 +59,14 @@ def build_parser() -> argparse.ArgumentParser:
     m.add_argument("--prompt-file", type=Path, help="use a custom transcription prompt from this file")
     m.add_argument("--timeout", type=float, default=600.0, help="seconds to wait for each model response")
 
+    t = p.add_argument_group("tesseract (--engine tesseract)")
+    t.add_argument("--lang", default="eng", help="Tesseract language(s), e.g. eng or eng+deu")
+    t.add_argument("--psm", type=int, default=4,
+                   help="Tesseract page segmentation mode: 4 = a column of text, 6 = a single uniform block, "
+                   "3 = automatic layout (several columns)")
+    t.add_argument("--min-conf", type=float, default=25.0,
+                   help="drop lines Tesseract reads with lower mean confidence (0-100)")
+
     f = p.add_argument_group("frame selection")
     f.add_argument("--sample-fps", type=float, default=6.0,
                    help="how many frames per second to analyse for motion (raise for fast scrolling)")
@@ -64,6 +78,8 @@ def build_parser() -> argparse.ArgumentParser:
     f.add_argument("--rotate", type=int, choices=[0, 90, 180, 270], default=0,
                    help="extra clockwise rotation if the video is sideways")
     f.add_argument("--max-frames", type=int, help="stop after this many keyframes")
+    f.add_argument("--no-rectify", action="store_true",
+                   help="don't straighten keyframes (shake and tilt correction)")
 
     o = p.add_argument_group("output and debugging")
     o.add_argument("--no-gap-marker", action="store_true",
@@ -100,18 +116,23 @@ def run(args: argparse.Namespace) -> int:
         crop=args.crop,
         rotate=args.rotate,
         max_keyframes=args.max_frames,
+        rectify=not args.no_rectify,
+        deskew=not args.no_rectify,
     )
 
     model = None
     if not args.frames_only:
-        prompt = args.prompt_file.read_text() if args.prompt_file else DEFAULT_PROMPT
-        model = VisionModel(ModelConfig(
-            base_url=args.base_url, model=args.model, api_key=args.api_key,
-            prompt=prompt, max_side=args.max_side, timeout=args.timeout,
-        ))
+        if args.engine == "tesseract":
+            model = TesseractReader(TesseractConfig(lang=args.lang, psm=args.psm, min_conf=args.min_conf))
+        else:
+            prompt = args.prompt_file.read_text() if args.prompt_file else DEFAULT_PROMPT
+            model = VisionModel(ModelConfig(
+                base_url=args.base_url, model=args.model, api_key=args.api_key,
+                prompt=prompt, max_side=args.max_side, timeout=args.timeout,
+            ))
         try:
             model.check()
-        except ModelError as e:
+        except ReaderError as e:
             log.error("%s", e)
             return 3
 
@@ -122,25 +143,37 @@ def run(args: argparse.Namespace) -> int:
 
     t0 = time.monotonic()
     n = 0
+    last = None  # previous keyframe that was read
     try:
         for kf in select_keyframes(str(video), fopts):
             n += 1
             if args.save_frames:
                 cv2.imwrite(str(args.save_frames / f"frame_{n:04d}_{kf.time:07.2f}s.jpg"), kf.image,
                             [cv2.IMWRITE_JPEG_QUALITY, 92])
+            if kf.resync:
+                log.info("lost track of the page before %.2fs; placing the next frame by its text", kf.time)
             if model is None:
                 log.info("keyframe %d at %.2fs", n, kf.time)
                 continue
             t1 = time.monotonic()
-            text = model.transcribe(kf.image)
-            added = doc.add(text)
+            if isinstance(model, TesseractReader):
+                text, quality = model.read(kf.image)
+            else:
+                text, quality = model.transcribe(kf.image), None
+            # Tracking says this frame overlaps the previous one: the merge may
+            # trust a thinner overlap.
+            adjacent = (last is not None and kf.segment == last.segment and not kf.resync
+                        and 0 < abs(kf.position - last.position) < 0.95)
+            added = doc.add(text, quality, adjacent)
+            last = kf
             log.info("frame %d at %6.2fs: %3d lines read, %3d new (%.1fs)",
                      n, kf.time, len(text.splitlines()), added, time.monotonic() - t1)
             if raw:
                 raw.write(json.dumps({"frame": n, "video_frame": kf.index, "time": round(kf.time, 3),
+                                      "segment": kf.segment, "position": round(kf.position, 3),
                                       "text": text}, ensure_ascii=False) + "\n")
                 raw.flush()
-    except ModelError as e:
+    except ReaderError as e:
         log.error("%s", e)
         return 3
     except KeyboardInterrupt:

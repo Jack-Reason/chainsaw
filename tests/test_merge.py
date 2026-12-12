@@ -70,3 +70,40 @@ def test_blank_lines_kept_between_paragraphs():
     d.add("para one line b is here\n\npara two line a is here\npara two line b is here")
     assert d.text() == ("para one line a is here\npara one line b is here\n\n"
                         "para two line a is here\npara two line b is here\n")
+
+
+def test_revisit_far_back_adds_nothing():
+    d = Document(MergeOptions(tail_window=10))
+    for k in range(1, 40, 3):
+        d.add(L(*range(k, k + 6)))
+    n = len(d.lines)
+    # The camera returns to lines read long ago (outside the tail window).
+    assert d.add(L(5, 6, 7, 8, 9)) == 0
+    assert d.gaps == 0 and len(d.lines) == n
+    # Then scrolling resumes and new lines continue at the end.
+    d.add(L(*range(40, 47)))
+    assert d.lines == L(*range(1, 47)).splitlines()
+
+
+def test_revisit_with_misreads_inside_document():
+    d = Document()
+    d.add(L(*range(1, 30)))
+    # Re-reading the middle, with one line misread differently.
+    assert d.add(L(10, 11, 12) + "\ngarbled reading here\n" + L(14, 15)) == 0
+    assert d.lines == L(*range(1, 30)).splitlines()
+
+
+def test_thin_overlap_trusted_when_tracking_says_adjacent():
+    from synth import make_lines
+    lines = make_lines(25, seed=4)
+    a = "\n".join(lines[:13])
+    # Only one line overlaps, and it was misread slightly.
+    b = "\n".join([lines[12].replace("o", "0", 2)] + lines[13:])
+    d = Document()
+    d.add(a)
+    d.add(b)
+    assert d.gaps == 1  # without tracking information: not enough evidence
+    d = Document()
+    d.add(a)
+    d.add(b, adjacent=True)
+    assert d.gaps == 0 and len(d.lines) == 25

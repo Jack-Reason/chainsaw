@@ -45,8 +45,11 @@ class ModelConfig:
     temperature: float = 0.0
 
 
-class ModelError(RuntimeError):
-    pass
+class ReaderError(RuntimeError):
+    """A frame reader (vision model or Tesseract) is missing or failed."""
+
+
+ModelError = ReaderError  # older name
 
 
 def encode_image(image: np.ndarray, max_side: int) -> str:
